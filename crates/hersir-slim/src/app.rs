@@ -59,6 +59,12 @@ pub struct App {
 
 impl App {
     pub fn open(paths: Paths) -> Result<AppRef> {
+        let claude_bin = std::env::var_os("HERSIR_SLIM_CLAUDE_BIN").filter(|v| !v.is_empty()).map(PathBuf::from);
+        App::open_with(paths, claude_bin)
+    }
+
+    /// `claude_bin` is the program to start in place of `claude` from PATH.
+    pub fn open_with(paths: Paths, claude_bin: Option<PathBuf>) -> Result<AppRef> {
         paths.ensure()?;
         let db = Db::open(&paths.db())?;
         let token = match std::fs::read_to_string(paths.token_file()) {
@@ -71,7 +77,6 @@ impl App {
         };
         let (bus, _) = broadcast::channel(1024);
         let computer = crate::switches::computer(&paths);
-        let claude_bin = std::env::var_os("HERSIR_SLIM_CLAUDE_BIN").filter(|v| !v.is_empty()).map(PathBuf::from);
         let app = Arc::new(App {
             paths,
             db,

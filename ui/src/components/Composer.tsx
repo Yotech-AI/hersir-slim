@@ -319,10 +319,8 @@ export function Composer() {
           placeholder="Message the Chief. Type @ to name a project."
           aria-label="Message the Chief"
           aria-autocomplete="list"
-          aria-expanded={listOpen}
           aria-controls={listOpen ? 'mention-list' : undefined}
           aria-activedescendant={listOpen ? `mention-${matches[active].id}` : undefined}
-          role="combobox"
           spellCheck
           onChange={(event) => {
             setText(event.target.value);

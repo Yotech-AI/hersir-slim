@@ -1,0 +1,488 @@
+//! The whole loop, with a fake Claude: the chat, the Chief, coordinators, checks, pull requests, and the rest.
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use hersir_slim::app::{App, AppRef};
+use hersir_slim::paths::Paths;
+use hersir_slim::{chat, chief, git, http, jobs, projects, state, timer, tools, usage};
+use serde_json::{json, Value};
+
+struct World {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    app: AppRef,
+    port: u16,
+}
+
+fn sh(folder: &Path, args: &[&str]) -> String {
+    git::run(folder, args).unwrap_or_else(|e| panic!("git {args:?}: {e}"))
+}
+
+impl World {
+    async fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.py");
+        let app = App::open_with(Paths::in_dir(&root.join("home")), Some(fake)).unwrap();
+        let (port, listener) = http::listen(&app, 0).await.unwrap();
+        std::fs::write(app.paths.port_file(), port.to_string()).unwrap();
+        tokio::spawn(http::serve(app.clone(), listener));
+        chief::start(&app);
+        World { _dir: dir, root, app, port }
+    }
+
+    /// A project with one commit, and a bare remote beside it when `remote`.
+    fn project(&self, name: &str, remote: bool, hersir_md: Option<&str>) -> projects::Project {
+        let folder = self.root.join(name);
+        sh(&self.root, &["init", "--quiet", "-b", "main", name]);
+        for (k, v) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")] {
+            sh(&folder, &["config", k, v]);
+        }
+        std::fs::write(folder.join("README.md"), "# test\n").unwrap();
+        if let Some(text) = hersir_md {
+            std::fs::write(folder.join("hersir.md"), text).unwrap();
+        }
+        sh(&folder, &["add", "-A"]);
+        sh(&folder, &["commit", "--quiet", "-m", "first"]);
+        if remote {
+            let bare = self.root.join(format!("{name}.git"));
+            sh(&self.root, &["init", "--quiet", "--bare", "-b", "main", &bare.display().to_string()]);
+            sh(&folder, &["remote", "add", "origin", &bare.display().to_string()]);
+            sh(&folder, &["push", "--quiet", "-u", "origin", "main"]);
+            sh(&folder, &["remote", "set-head", "origin", "main"]);
+        }
+        projects::add(&self.app, &folder.display().to_string(), None, false).unwrap().project
+    }
+
+    fn scenario(&self, s: Value) {
+        let dir = self.root.join("home/fake");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("scenario.json"), s.to_string()).unwrap();
+    }
+
+    /// Every turn the fake Claude played, in order.
+    fn calls(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.root.join("home/fake/calls.jsonl")).unwrap_or_default()
+            .lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    fn calls_of(&self, role: &str) -> Vec<Value> {
+        self.calls().into_iter().filter(|c| c["role"] == role).collect()
+    }
+
+    fn job(&self, p: &projects::Project) -> jobs::Job {
+        jobs::latest(&self.app.db, p.id).expect("the project has a job")
+    }
+
+    fn chat(&self) -> Vec<(String, String)> {
+        chat::list(&self.app.db, None, 100, None).0.into_iter().map(|m| (m.speaker, m.text)).collect()
+    }
+
+    async fn until(&self, what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            if start.elapsed() > Duration::from_secs(30) {
+                panic!("waited too long for: {what}\ncalls: {:#?}\nchat: {:#?}", self.calls().iter().map(|c| format!("{} said {:?}", c["role"], c["said"])).collect::<Vec<_>>(), self.chat());
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    /// Until nothing runs any more: no job is driven, the Chief is idle with nothing waiting.
+    async fn settled(&self) {
+        let mut calm = 0;
+        self.until("everything to settle", || {
+            let idle = self.app.driving.lock().unwrap().is_empty()
+                && !self.app.chief.busy.load(std::sync::atomic::Ordering::Relaxed)
+                && self.app.chief.waiting.load(std::sync::atomic::Ordering::Relaxed) == 0;
+            calm = if idle { calm + 1 } else { 0 };
+            calm > 12
+        }).await;
+    }
+
+    async fn http(&self, method: &str, path: &str, token: Option<&str>, headers: &[(&str, &str)], body: Option<Value>) -> (u16, Value) {
+        let url = format!("http://127.0.0.1:{}{path}", self.port);
+        let (method, token) = (method.to_string(), token.map(str::to_string));
+        let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        tokio::task::spawn_blocking(move || {
+            let mut req = ureq::request(&method, &url);
+            if let Some(t) = token {
+                req = req.set("Authorization", &format!("Bearer {t}"));
+            }
+            for (k, v) in &headers {
+                req = req.set(k, v);
+            }
+            let res = match body {
+                Some(b) => req.send_json(b),
+                None => req.call(),
+            };
+            match res {
+                Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+                Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+                Err(e) => panic!("{e}"),
+            }
+        }).await.unwrap()
+    }
+}
+
+fn ask(project: &str, job: &str) -> Value {
+    json!({ "name": "ask_coordinator", "args": { "project": project, "instructions": "Keep it small.", "job": job } })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_goes_from_the_chat_to_a_checked_pull_request() {
+    std::env::set_var("CLAUDECODE", "1");
+    let w = World::new().await;
+    let p = w.project("shop-web", true, None);
+    w.scenario(json!({
+        "chief": [ { "tools": [ask("shop-web", "new")], "text": "On it." }, { "text": "shop-web is ready for review." } ],
+        "coordinator": [ { "sub_agents": 2 }, { "pr": "https://example.test/acme/shop-web/pull/7" } ],
+    }));
+    let picture = chat::save_upload(&w.app, "mock up.png", b"png").unwrap();
+    let said = "@shop-web add a dark mode — keep the switch in the header, exactly like the mock-up";
+    chief::say(&w.app, said, &[picture["id"].as_str().unwrap().to_string()]);
+    w.settled().await;
+
+    let job = w.job(&p);
+    assert_eq!(job.status, "in_review", "{job:?}");
+    assert_eq!(job.pr_url.as_deref(), Some("https://example.test/acme/shop-web/pull/7"));
+    assert_eq!(job.branch.as_deref(), Some("hersir/job"));
+    assert_eq!(job.tested_sha, job.commit_sha);
+    assert_eq!(job.checks, format!("tester: pass on {}\n", &job.commit_sha.clone().unwrap()[..10]));
+    assert!(git::rev(&p.folder, "origin/hersir/job").is_some(), "the branch was pushed after the checks");
+
+    // The user's words and file reach the coordinator as written, next to what the Chief adds.
+    let coordinator = w.calls_of("coordinator");
+    let first = coordinator[0]["prompt"].as_str().unwrap();
+    assert!(first.contains(said) && first.contains("Keep it small.") && first.contains("mock-up.png"), "{first}");
+    assert!(coordinator[1]["prompt"].as_str().unwrap().contains("open a pull request"));
+    assert_eq!((coordinator[0]["resume"].clone(), coordinator[1]["resume"].clone()), (json!(false), json!(true)), "one session per project");
+    assert_eq!(coordinator[0]["cwd"], json!(p.folder));
+    // The Chief sees the project's state under an @, and is told when the work is done.
+    let chief_calls = w.calls_of("chief");
+    assert!(chief_calls[0]["prompt"].as_str().unwrap().contains("[State of @shop-web, added by the program]"));
+    assert!(chief_calls[0]["prompt"].as_str().unwrap().contains("fresh session"), "a new session starts with a hand-over");
+    let told = chief_calls[1]["prompt"].as_str().unwrap();
+    assert!(told.starts_with("[Hersir Slim] shop-web · job #1") && told.contains("waits for review") && told.contains("pull/7"), "{told}");
+    assert_eq!(chief_calls[1]["resume"], json!(true));
+    // The tester is a fresh session in the same folder, told to change nothing.
+    let tester = &w.calls_of("tester")[0];
+    assert!(tester["prompt"].as_str().unwrap().contains(said));
+    assert_eq!(tester["resume"], json!(false));
+
+    // What every session was started with: the user's own setup, untouched.
+    for c in w.calls() {
+        let argv: Vec<&str> = c["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for never in ["--permission-mode", "--strict-mcp-config", "--setting-sources", "--dangerously-skip-permissions", "--tools", "--disallowedTools"] {
+            assert!(!argv.contains(&never), "{never} was passed to a {}", c["role"]);
+        }
+        assert_eq!(c["env"]["CLAUDECODE"], Value::Null, "a started session must not look like a child of another");
+        assert_eq!(argv.contains(&"--mcp-config"), c["role"] == "chief", "only the Chief gets Hersir Slim's tools");
+    }
+
+    assert_eq!(w.chat(), vec![
+        ("user".to_string(), said.to_string()),
+        ("chief".to_string(), "On it.".to_string()),
+        ("chief".to_string(), "shop-web is ready for review.".to_string()),
+    ]);
+
+    // Time and tokens per role, sub-agents apart.
+    let rows: Vec<(String, String, i64)> = usage::rows(&w.app.db, 0, i64::MAX).into_iter().map(|r| (r.project, r.role, r.runs)).collect();
+    assert_eq!(rows, vec![
+        ("shop-web".into(), "coordinator".into(), 2), ("shop-web".into(), "sub-agents".into(), 2), ("shop-web".into(), "tester".into(), 1),
+        ("General".into(), "chief".into(), 2),
+    ]);
+
+    // Merged on the remote: the next look finds it.
+    let bare = w.root.join("shop-web.git").display().to_string();
+    sh(&w.root, &["--git-dir", &bare, "update-ref", "refs/heads/main", "refs/heads/hersir/job"]);
+    let app = w.app.clone();
+    tokio::task::spawn_blocking(move || jobs::look_for_merges(&app)).await.unwrap();
+    assert_eq!(w.job(&p).status, "merged");
+    w.settled().await;
+    assert!(w.calls_of("chief").last().unwrap()["prompt"].as_str().unwrap().contains("was merged into `main`"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_checks_go_back_and_the_third_waits_for_the_user() {
+    let w = World::new().await;
+    let p = w.project("api", false, None);
+    w.scenario(json!({
+        "chief": [ { "tools": [ask("api", "new")] } ],
+        "tester": [ { "verdict": "fail", "findings": "1. The total is wrong for an empty cart." }, { "verdict": "fail", "findings": "1. Still wrong." }, { "verdict": "fail", "findings": "1. And again." } ],
+    }));
+    chief::say(&w.app, "fix the cart total in api", &[]);
+    w.settled().await;
+    let job = w.job(&p);
+    assert_eq!((job.status.as_str(), job.rounds), ("waiting_user", 2), "{job:?}");
+    assert_eq!(job.tested_sha, None);
+    let coordinator = w.calls_of("coordinator");
+    assert_eq!(coordinator.len(), 3);
+    assert!(coordinator[1]["prompt"].as_str().unwrap().contains("The total is wrong for an empty cart."));
+    let told = w.calls_of("chief").last().unwrap()["prompt"].as_str().unwrap().to_string();
+    assert!(told.contains("failed it 3 times") && told.contains("And again."), "{told}");
+    assert_eq!(state::status(Some(&job)), "waiting");
+
+    // The user says how to go on: the rounds start over, on the same job and branch.
+    w.scenario(json!({ "chief": [ {}, {}, { "tools": [ask("api", "continue")] } ], "tester": [ {}, {}, {}, { "verdict": "pass" } ] }));
+    chief::say(&w.app, "an empty cart totals zero", &[]);
+    w.settled().await;
+    let job = w.job(&p);
+    assert_eq!((job.id, job.status.as_str()), (1, "done"), "no remote, so nothing to push: {job:?}");
+    assert!(w.calls_of("coordinator").last().unwrap()["prompt"].as_str().unwrap().starts_with("A follow-up on job #1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_only_counts_when_the_folder_is_left_alone() {
+    let w = World::new().await;
+    let p = w.project("site", false, None);
+    w.scenario(json!({ "chief": [ { "tools": [ask("site", "new")] } ], "tester": [ { "dirty": true, "verdict": "pass" } ] }));
+    chief::say(&w.app, "new footer for site", &[]);
+    w.settled().await;
+    let job = w.job(&p);
+    assert_eq!(job.status, "waiting_user");
+    assert_eq!(job.tested_sha, None, "a pass from a tester that changed files is no pass");
+    assert!(w.calls_of("chief").last().unwrap()["prompt"].as_str().unwrap().contains("changed files in the folder"));
+
+    // A coordinator that reports finished with uncommitted work is sent back.
+    let q = w.project("docs", false, None);
+    w.scenario(json!({ "chief": [ {}, {}, { "tools": [ask("docs", "new")] } ], "coordinator": [ {}, { "dirty": true }, {} ], "tester": [ {}, {} ] }));
+    chief::say(&w.app, "docs: add a page", &[]);
+    w.until("the coordinator to be sent back", || w.calls_of("coordinator").len() >= 3).await;
+    assert!(w.calls_of("coordinator")[2]["prompt"].as_str().unwrap().contains("uncommitted changes to tracked files"));
+    sh(&q.folder, &["checkout", "--quiet", "--", "README.md"]);
+    w.settled().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_without_a_result_block_is_asked_for_once() {
+    let w = World::new().await;
+    let p = w.project("one", false, Some("- testing: off\n"));
+    w.scenario(json!({ "chief": [ { "tools": [ask("one", "new")] } ], "coordinator": [ { "result": "none" }, {} ] }));
+    chief::say(&w.app, "do the thing in one", &[]);
+    w.settled().await;
+    assert_eq!(w.job(&p).status, "done");
+    assert!(w.calls_of("coordinator")[1]["prompt"].as_str().unwrap().contains("no result block"));
+    assert!(w.calls_of("tester").is_empty(), "testing is off in its hersir.md");
+
+    let q = w.project("two", false, None);
+    w.scenario(json!({ "chief": [ {}, {}, { "tools": [ask("two", "new")] } ], "coordinator": [ {}, {}, { "result": "none" }, { "result": "none", "text": "I am lost." } ] }));
+    chief::say(&w.app, "do the thing in two", &[]);
+    w.settled().await;
+    assert_eq!(w.job(&q).status, "no_result");
+    assert!(w.calls_of("chief").last().unwrap()["prompt"].as_str().unwrap().contains("I am lost."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinators_question_is_answered_and_the_job_goes_on() {
+    let w = World::new().await;
+    let p = w.project("shop", false, Some("- testing: off\n"));
+    w.scenario(json!({
+        "chief": [ { "tools": [ask("shop", "new")] }, { "text": "The coordinator asks: blue or green?" },
+                   { "tools": [{ "name": "answer_question", "args": { "project": "shop", "answer": "Green it is." } }] } ],
+        "coordinator": [ { "result": "question", "question": "Blue or green?" }, {} ],
+    }));
+    chief::say(&w.app, "shop: pick a new accent colour", &[]);
+    w.until("the question", || jobs::latest(&w.app.db, p.id).is_some_and(|j| j.status == "question")).await;
+    w.settled().await;
+    assert_eq!(w.job(&p).question.as_deref(), Some("Blue or green?"));
+    assert_eq!(state::status(Some(&w.job(&p))), "asks");
+    assert!(w.calls_of("chief")[1]["prompt"].as_str().unwrap().contains("Blue or green?"));
+    assert_eq!(w.chat().last().unwrap().1, "The coordinator asks: blue or green?");
+
+    chief::say(&w.app, "green, like the logo", &[]);
+    w.settled().await;
+    assert_eq!(w.job(&p).status, "done");
+    let answer = w.calls_of("coordinator")[1]["prompt"].as_str().unwrap().to_string();
+    assert!(answer.starts_with("The answer to your question on job #1") && answer.contains("Green it is.") && answer.contains("green, like the logo"), "{answer}");
+    assert!(tools::call(&w.app, "answer_question", &json!({ "project": "shop", "answer": "x" })).unwrap_err().to_string().contains("no question open"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hersir_md_decides_about_pull_requests_and_merging() {
+    let w = World::new().await;
+    // merge on: the coordinator merges after the checks, and the program sees that it did.
+    let merging = w.project("merging", true, Some("- merge: on\n- pentest: on\n"));
+    // pull-requests off, merge off: checked, and nothing leaves the computer.
+    let local = w.project("local", true, Some("- pull-requests: off\n"));
+    w.scenario(json!({
+        "chief": [ { "tools": [ask("merging", "new"), ask("local", "new")] } ],
+        "coordinator": [ {}, {}, { "merge": true } ],
+    }));
+    chief::say(&w.app, "tidy up both", &[]);
+    w.settled().await;
+    let job = w.job(&merging);
+    assert_eq!(job.status, "merged", "{job:?}");
+    assert!(job.checks.contains("tester: pass") && job.checks.contains("pentester: pass"), "{}", job.checks);
+    assert!(git::is_ancestor(&merging.folder, &job.tested_sha.unwrap(), "origin/main"));
+    let job = w.job(&local);
+    assert_eq!(job.status, "done");
+    assert!(git::rev(&local.folder, "origin/hersir/job").is_none(), "nothing was pushed");
+    assert_eq!(w.calls_of("coordinator").len(), 3, "the local project's coordinator got no delivery turn");
+    assert_eq!(w.calls_of("pentester").len(), 1);
+
+    // A work branch can't switch its own checks off: the merged hersir.md counts.
+    let (s, _) = w.app.switches(&local, 0);
+    assert!(s.testing && !s.pull_requests);
+    std::fs::write(local.folder.join("hersir.md"), "- testing: off\n- pull-requests: on\n").unwrap();
+    sh(&local.folder, &["commit", "--quiet", "-am", "switch my own checks off"]);
+    let (s, _) = w.app.switches(&local, 0);
+    assert!(s.testing && !s.pull_requests, "read from the remote's default branch, not from the work branch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_arrives_while_a_coordinator_is_busy_waits_for_its_step_to_end() {
+    let w = World::new().await;
+    let p = w.project("busy", false, Some("- testing: off\n"));
+    w.scenario(json!({
+        "chief": [ { "tools": [ask("busy", "new")] }, { "tools": [ask("busy", "new")], "text": "Passed on." } ],
+        "coordinator": [ { "sleep": 1.5 }, {} ],
+    }));
+    chief::say(&w.app, "busy: build the importer", &[]);
+    w.until("the coordinator to be working", || w.app.progress.lock().unwrap().get(&p.id).is_some_and(|g| g.text != "starting")).await;
+    let s = state::json(&w.app);
+    assert_eq!(s["projects"][0]["status"], "working");
+    assert_eq!(s["projects"][0]["progress"]["text"], "Bash: npm test");
+    chief::say(&w.app, "also make it read CSV", &[]);
+    w.settled().await;
+    let coordinator = w.calls_of("coordinator");
+    assert_eq!(coordinator.len(), 2);
+    assert!(coordinator[1]["prompt"].as_str().unwrap().contains("also make it read CSV"));
+    assert_eq!(jobs::recent(&w.app.db, p.id, 10).len(), 1, "it joined the job in progress");
+    assert!(w.calls_of("chief")[1]["tools"][0]["result"].as_str().unwrap().contains("is busy with job #1"));
+    assert_eq!(w.job(&p).status, "done");
+    assert!(state::json(&w.app)["projects"][0]["job"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_and_the_clis_own_questions() {
+    let w = World::new().await;
+    let p = w.project("slow", false, Some("- testing: off\n"));
+    w.scenario(json!({ "chief": [ { "tools": [ask("slow", "new")] } ], "coordinator": [ { "sleep": 20 }, { "ask_permission": "rm -rf build" } ] }));
+    chief::say(&w.app, "slow: rebuild", &[]);
+    w.until("the coordinator to be working", || w.app.progress.lock().unwrap().contains_key(&p.id)).await;
+    assert!(jobs::stop(&w.app, &p));
+    w.settled().await;
+    assert_eq!(w.job(&p).status, "stopped");
+    assert_eq!(state::status(Some(&w.job(&p))), "idle");
+    assert!(!jobs::stop(&w.app, &p));
+
+    // The CLI's own permission question shows in the chat, and the answer goes back into the session.
+    tools::call(&w.app, "ask_coordinator", &json!({ "project": "slow", "instructions": "Go on.", "job": "continue" })).unwrap();
+    w.until("the question", || !state::questions(&w.app).is_empty()).await;
+    let q = state::json(&w.app)["questions"][0].clone();
+    assert_eq!((q["who"].as_str(), q["tool"].as_str(), q["description"].as_str(), q["can_always"].as_bool()), (Some("slow"), Some("Bash"), Some("Bash: rm -rf build"), Some(true)));
+    let (code, _) = w.http("POST", &format!("/api/questions/{}", q["id"]), Some(&w.app.token), &[], Some(json!({ "allow": true, "always": true }))).await;
+    assert_eq!(code, 200);
+    w.settled().await;
+    let granted = w.calls_of("coordinator").last().unwrap()["permission"].clone();
+    assert_eq!(granted["behavior"], "allow");
+    assert_eq!(granted["updatedInput"]["command"], "rm -rf build");
+    assert_eq!(granted["updatedPermissions"][0]["type"], "addRules");
+    assert!(state::questions(&w.app).is_empty());
+    assert_eq!(w.job(&p).status, "done");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chief_starts_fresh_when_its_session_is_gone_and_stays_quiet_when_told() {
+    let w = World::new().await;
+    w.scenario(json!({ "chief": [ { "text": "Hello." }, { "lost": true }, { "text": "Here again." }, { "text": "<quiet/>" }, { "text": "site needs you." } ] }));
+    chief::say(&w.app, "hi", &[]);
+    w.settled().await;
+    chief::say(&w.app, "are you there?", &[]);
+    w.settled().await;
+    let calls = w.calls_of("chief");
+    assert_eq!(calls.len(), 3);
+    assert_eq!((calls[1]["resume"].clone(), calls[2]["resume"].clone()), (json!(true), json!(false)));
+    let handover = calls[2]["prompt"].as_str().unwrap();
+    assert!(handover.contains("User: hi") && handover.contains("Chief: Hello.") && handover.ends_with("are you there?"), "{handover}");
+    assert_eq!(w.chat().last().unwrap(), &("chief".to_string(), "Here again.".to_string()));
+
+    // A timed check with nothing under way doesn't wake the Chief at all.
+    assert!(!timer::round(&w.app).await);
+    // With something waiting it does, and a quiet answer stays out of the chat.
+    let p = w.project("site", false, None);
+    w.app.db.exec("INSERT INTO jobs(project_id, title, request, status, question, created_at, updated_at) VALUES (?1, 'Footer', 'x', 'question', 'Which one?', 0, 0)", [p.id]);
+    let before = w.chat().len();
+    assert!(timer::round(&w.app).await);
+    w.settled().await;
+    let check = w.calls_of("chief").last().unwrap()["prompt"].as_str().unwrap().to_string();
+    assert!(check.contains("Timed check") && check.contains("It asks: Which one?"), "{check}");
+    assert_eq!(w.chat().len(), before);
+    assert!(timer::round(&w.app).await);
+    w.settled().await;
+    assert_eq!(w.chat().last().unwrap().1, "site needs you.");
+    // Clear chat: the next turn starts a fresh session that knows nothing of the old chat.
+    let (code, _) = w.http("POST", "/api/chat/clear", Some(&w.app.token), &[], None).await;
+    assert_eq!(code, 200);
+    chief::say(&w.app, "fresh start", &[]);
+    w.settled().await;
+    let last = w.calls_of("chief").last().unwrap().clone();
+    assert_eq!(last["resume"], json!(false));
+    assert!(!last["prompt"].as_str().unwrap().contains("Hello."));
+    assert_eq!(w.chat().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_api_answers_only_its_own_page_with_the_token() {
+    let w = World::new().await;
+    let t = w.app.token.clone();
+    let own = format!("http://127.0.0.1:{}", w.port);
+    assert_eq!(w.http("GET", "/api/state", None, &[], None).await.0, 401);
+    assert_eq!(w.http("GET", "/api/state", Some("wrong"), &[], None).await.0, 401);
+    assert_eq!(w.http("GET", "/api/state", Some(&t), &[("Origin", "https://evil.example")], None).await.0, 403);
+    assert_eq!(w.http("GET", "/api/state", Some(&t), &[("Host", "evil.example")], None).await.0, 403);
+    assert_eq!(w.http("GET", "/api/nope", Some(&t), &[], None).await.0, 404);
+    let (code, s) = w.http("GET", "/api/state", Some(&t), &[("Origin", &own)], None).await;
+    assert_eq!(code, 200);
+    assert_eq!(s["chief"], json!({ "busy": false, "provider": "claude", "model": null, "effort": null, "waiting": 0 }));
+    assert_eq!(s["providers"][0]["id"], "claude");
+    assert_eq!(s["settings"]["check_every"], 15);
+
+    // Adding a project, by the page and from zero.
+    let folder = w.root.join("fresh").display().to_string();
+    let (code, r) = w.http("POST", "/api/projects", Some(&t), &[], Some(json!({ "folder": folder, "create": true }))).await;
+    assert_eq!((code, r["project"]["name"].as_str()), (200, Some("fresh")), "{r}");
+    let (code, r) = w.http("POST", "/api/projects", Some(&t), &[], Some(json!({ "folder": w.root.join("nope").display().to_string() }))).await;
+    assert_eq!(code, 400);
+    assert!(r["error"].as_str().unwrap().contains("start the project from zero"));
+    let s = w.http("GET", "/api/state", Some(&t), &[], None).await.1;
+    assert_eq!(s["projects"][0]["switches"], json!({ "testing": true, "pentest": false, "sub_agents": true, "pull_requests": true, "merge": false, "issues": false }));
+    assert_eq!(s["projects"][0]["status"], "idle");
+
+    // The chat over the API: send, list, search; the models come from the CLI.
+    hersir_slim::refresh_models(&w.app);
+    w.scenario(json!({ "chief": [ { "text": "Hello there." } ] }));
+    let (code, r) = w.http("POST", "/api/messages", Some(&t), &[], Some(json!({ "text": "hello @fresh" }))).await;
+    assert_eq!((code, r["message"]["speaker"].as_str()), (200, Some("user")));
+    assert_eq!(w.http("POST", "/api/messages", Some(&t), &[], Some(json!({ "text": "  " }))).await.0, 400);
+    w.settled().await;
+    let all = w.http("GET", "/api/messages", Some(&t), &[], None).await.1;
+    assert_eq!(all["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(all["messages"][1], json!({ "id": 2, "at": all["messages"][1]["at"], "speaker": "chief", "text": "Hello there.", "attachments": [], "streaming": false }));
+    let found = w.http("GET", "/api/messages?q=THERE", Some(&t), &[], None).await.1;
+    assert_eq!(found["messages"].as_array().unwrap().len(), 1);
+    let older = w.http("GET", "/api/messages?before=2&limit=1", Some(&t), &[], None).await.1;
+    assert_eq!((older["messages"][0]["id"].clone(), older["more"].clone()), (json!(1), json!(false)));
+    w.until("the models", || !w.app.models.lock().unwrap().is_empty()).await;
+    let s = w.http("GET", "/api/state", Some(&t), &[], None).await.1;
+    assert_eq!(s["providers"][0]["models"][0], json!({ "value": "opus", "name": "Fake Opus", "description": "The big one", "efforts": ["low", "high"] }));
+    assert_eq!(w.http("POST", "/api/chief/pick", Some(&t), &[], Some(json!({ "provider": "claude", "model": "opus", "effort": "high" }))).await.0, 200);
+    assert_eq!(w.http("POST", "/api/chief/pick", Some(&t), &[], Some(json!({ "provider": "claude", "model": "gpt" }))).await.0, 400);
+    chief::say(&w.app, "again", &[]);
+    w.settled().await;
+    let argv = w.calls_of("chief").last().unwrap()["argv"].clone();
+    let argv: Vec<&str> = argv.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(argv.windows(2).any(|p| p == ["--model", "opus"]) && argv.windows(2).any(|p| p == ["--effort", "high"]), "{argv:?}");
+    let usage = w.http("GET", "/api/usage", Some(&t), &[], None).await.1;
+    assert_eq!(usage["rows"][0]["role"], "chief");
+    assert_eq!(usage["totals"]["runs"], 2);
+
+    // Tools over the API, as `hersir-slim mcp` calls them.
+    let (code, r) = w.http("POST", "/api/tool/memory_write", Some(&t), &[], Some(json!({ "name": "user", "content": "Likes small pull requests." }))).await;
+    assert_eq!((code, r["text"].as_str()), (200, Some("Saved the note user.")));
+    assert!(w.http("POST", "/api/tool/get_chief_brief", Some(&t), &[], Some(json!({}))).await.1["text"].as_str().unwrap().contains("- user: Likes small pull requests."));
+    assert_eq!(w.http("POST", "/api/tool/get_project", Some(&t), &[], Some(json!({ "project": "nope" }))).await.0, 400);
+    // The page itself needs no token; a file does.
+    assert_eq!(w.http("GET", "/api/uploads/u1", None, &[], None).await.0, 401);
+}
