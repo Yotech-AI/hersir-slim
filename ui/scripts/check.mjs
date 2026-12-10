@@ -33,7 +33,7 @@ async function check(name, scenario, run) {
   page.on('pageerror', (error) => errors.push(String(error)));
   page.on('console', (m) => {
     // Refusals the checks provoke on purpose, and the stream being cut, are not the page's errors.
-    if (m.type() === 'error' && !/status of 40\d|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION/.test(m.text())) errors.push(m.text());
+    if (m.type() === 'error' && !/status of 40\d|ERR_INCOMPLETE_CHUNKED_ENCODING|ERR_CONNECTION|ERR_FAILED/.test(m.text())) errors.push(m.text());
   });
   try {
     if (scenario) {
@@ -457,6 +457,43 @@ await check('the event stream reconnects and catches up', 'default', async (page
   await page.waitForFunction(() => [...document.querySelectorAll('.msg.chief')].some((el) => el.textContent.includes('Said while the page was reconnecting.')), null, { timeout: 5000 });
   mock.say('chief', 'And one over the new stream.');
   await page.waitForFunction(() => [...document.querySelectorAll('.msg.chief')].some((el) => el.textContent.includes('And one over the new stream.')), null, { timeout: 3000 });
+});
+
+await check('a message sent while the Chief is busy waits its turn, and is shown as waiting', 'default', async (page) => {
+  await box(page).fill('@website first');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.send.stop');
+  await box(page).fill('@website second');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.queued');
+  expect((await page.locator('.queued').innerText()) === '1 message waiting', `it reads "${await page.locator('.queued').innerText()}"`);
+  expect((await page.locator('.msg.user').last().innerText()).includes('second'), 'the second message is not in the chat');
+  await page.keyboard.press('Escape'); // stop: the mock drops what waited
+  await idle(page);
+});
+
+await check('a failed send can be tried again', 'default', async (page) => {
+  let fail = true;
+  await page.route('**/api/messages', (route) => (route.request().method() === 'POST' && fail ? route.abort() : route.continue()));
+  await box(page).fill('@website will fail first');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.msg.failed');
+  expect((await page.locator('.failed-text').innerText()).startsWith('Not sent.'), 'the failure is not said');
+  fail = false;
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await page.waitForSelector('.msg.failed', { state: 'detached' });
+  await page.waitForSelector('.send.stop');
+  expect((await page.locator('.msg.user').last().innerText()).includes('will fail first'), 'the message is not in the chat after trying again');
+  await idle(page);
+});
+
+await check('losing the program shows a quiet notice, and it goes when the line is back', 'default', async (page) => {
+  await page.route('**/api/events', (route) => route.abort());
+  mock.drop();
+  await page.waitForSelector('.notice', { timeout: 8000 });
+  expect((await page.locator('.notice').innerText()).includes('Reconnecting'), 'the notice does not say it is reconnecting');
+  await page.unroute('**/api/events');
+  await page.waitForSelector('.notice', { state: 'detached', timeout: 20000 });
 });
 
 await check('typing and streaming stay quick with a long history on screen', 'long', async (page) => {

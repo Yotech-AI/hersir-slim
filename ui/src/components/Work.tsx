@@ -186,7 +186,8 @@ function WorkPanel({ project, id }: { project: Project; id: string }) {
           const kind = kindOf(line.text);
           const open = unfolded === key;
           // One line each: the whole text shows on a click, and when the pointer rests on it.
-          const flat = (kind === 'words' ? unmarked(line.text) : line.text).replace(/\s+/g, ' ').trim();
+          const whole = kind === 'words' ? unmarked(line.text) : line.text;
+          const flat = whole.replace(/\s+/g, ' ').trim();
           return (
             <li key={key} className={`${kind}${open ? ' open' : ''}`}>
               <time>{timeOfDay(line.at)}</time>
@@ -198,7 +199,7 @@ function WorkPanel({ project, id }: { project: Project; id: string }) {
                 title={open ? undefined : line.text}
                 onClick={() => setUnfolded(open ? null : key)}
               >
-                {open ? line.text : flat}
+                {open ? whole : flat}
               </button>
             </li>
           );

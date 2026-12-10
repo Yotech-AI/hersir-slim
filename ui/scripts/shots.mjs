@@ -237,7 +237,7 @@ try {
         const problems = [];
         page.on('pageerror', (error) => problems.push(String(error)));
         page.on('console', (message) => {
-          if (message.type() === 'error' && !/401/.test(message.text())) problems.push(message.text());
+          if (message.type() === 'error' && !/401|ERR_FAILED/.test(message.text())) problems.push(message.text());
         });
         const file = `${name}-${theme}-${width}.png`;
         try {

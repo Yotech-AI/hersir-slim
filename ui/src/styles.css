@@ -1781,7 +1781,7 @@ kbd {
   left: -4px;
   width: 364px;
   max-width: calc(100cqw - 2 * var(--pad));
-  max-height: min(480px, calc(100dvh - 150px));
+  max-height: min(580px, calc(100dvh - 150px));
   overflow-y: auto;
 }
 

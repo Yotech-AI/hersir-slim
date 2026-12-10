@@ -152,7 +152,11 @@ impl App {
 
     /// A line for `get_updates`: what an MCP client should hear the next time it asks.
     pub fn update(&self, text: &str) {
-        let _ = self.db.with(|c| c.execute("INSERT INTO updates(at, text) VALUES (?1, ?2)", rusqlite::params![now_ms(), text]));
+        let id = self.db.exec("INSERT INTO updates(at, text) VALUES (?1, ?2)", rusqlite::params![now_ms(), text]);
+        // Nobody may ever ask; keep only the latest.
+        if id % 50 == 0 {
+            self.db.exec("DELETE FROM updates WHERE id <= ?1", [id - 200]);
+        }
     }
 
     pub fn turn_running(&self, key: &str) -> bool {
