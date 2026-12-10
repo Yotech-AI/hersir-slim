@@ -29,6 +29,7 @@ const TOOLS: &[Tool] = &[
         ("job", "string", true, "\"new\" starts a separate job on a new branch. \"continue\" is a follow-up, correction or answer on the job in progress (or the one in review)."),
         ("title", "string", false, "A short title for a new job."),
         ("user_message", "string", false, "Only when you are not the Chief inside the Hersir Slim chat (for example in Claude Desktop): the user's own words, exactly as written."),
+        ("with_changes", "boolean", false, "Start a new job although the folder holds uncommitted changes. Only after the tool refused for that reason and the user said to go on."),
     ] },
     Tool { name: "answer_question", about: "Answers the question a project's coordinator asked, so it goes on with its job.", args: &[
         ("project", "string", true, "The project's name."),
@@ -160,6 +161,7 @@ pub fn call(app: &AppRef, name: &str, args: &Value) -> Result<String> {
                 attachments: files,
                 new_job,
                 title: text(args, "title").map(str::to_string),
+                with_changes: flag(args, "with_changes"),
             })?
         }
         "answer_question" => {
@@ -168,7 +170,7 @@ pub fn call(app: &AppRef, name: &str, args: &Value) -> Result<String> {
                 .ok_or_else(|| anyhow!("{}'s coordinator has no question open.", p.name))?;
             let (chat_words, files) = from_the_chat(app);
             let _ = job;
-            jobs::ask(app, &p, jobs::Ask { instructions: need(args, "answer")?.to_string(), user_message: chat_words, attachments: files, new_job: false, title: None })?
+            jobs::ask(app, &p, jobs::Ask { instructions: need(args, "answer")?.to_string(), user_message: chat_words, attachments: files, new_job: false, title: None, with_changes: false })?
         }
         "read_coordinator" => {
             let p = projects::need(&app.db, need(args, "project")?)?;

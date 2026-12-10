@@ -35,9 +35,18 @@ function marked(text: string, query: string): ReactNode[] {
   return out;
 }
 
+/** Markdown's marks taken out, for a line of plain text. */
+function unmarked(text: string): string {
+  return text
+    .replace(/```[\w-]*/g, '')
+    .replace(/[*`]+/g, '')
+    .replace(/^\s*(#+|>|\|?[-:| ]{3,}\|?)\s*/gm, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+}
+
 /** A line or two around the first place the text was found. */
 function snippet(text: string, query: string): string {
-  const flat = text.replace(/\s+/g, ' ').trim();
+  const flat = unmarked(text).replace(/\s+/g, ' ').trim();
   const at = flat.toLowerCase().indexOf(query.toLowerCase());
   if (at <= 70) return flat.slice(0, 220) + (flat.length > 220 ? '…' : '');
   const start = flat.lastIndexOf(' ', at - 50);

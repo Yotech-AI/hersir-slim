@@ -20,6 +20,8 @@ pub struct TurnSpec {
     pub effort: Option<String>,
     /// Hersir Slim's own MCP server, for the Chief. Added to the user's servers, never in place of them.
     pub mcp_config: Option<PathBuf>,
+    /// The MCP server that has to be connected before the message is sent (the Chief can't work without its tools).
+    pub wait_for_mcp: Option<String>,
     pub allowed_tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     pub add_dirs: Vec<PathBuf>,
@@ -59,6 +61,9 @@ pub struct Usage {
     /// False when the CLI reported nothing.
     pub measured: bool,
     pub model: Option<String>,
+    /// What the CLI reports for the session as a whole, all models together: input, output, cached tokens. A
+    /// continued session reports the sum of all its turns here, so the caller takes the difference.
+    pub session_total: (i64, i64, i64),
 }
 
 #[derive(Clone, Debug, Default)]

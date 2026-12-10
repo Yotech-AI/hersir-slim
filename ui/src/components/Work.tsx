@@ -52,20 +52,22 @@ function WorkLine({ project, now, open, onToggle }: { project: Project; now: num
         <StatusDot status={project.status} />
         <span className="work-summary">
           <span className="work-name">{project.name}</span>
-          <span className="sep"> · </span>
-          {STATUS_LABEL[project.status]}
-          {agents > 0 && (
-            <>
-              <span className="sep"> · </span>
-              {plural(agents, 'sub-agent')}
-            </>
-          )}
-          {from !== null && (
-            <>
-              <span className="sep"> · </span>
-              {since(from, now)}
-            </>
-          )}
+          <span className="work-rest">
+            <span className="sep"> · </span>
+            {STATUS_LABEL[project.status]}
+            {agents > 0 && (
+              <>
+                <span className="sep"> · </span>
+                {plural(agents, 'sub-agent')}
+              </>
+            )}
+            {from !== null && (
+              <>
+                <span className="sep"> · </span>
+                {since(from, now)}
+              </>
+            )}
+          </span>
         </span>
         <span className="work-doing">{project.progress?.text}</span>
         <ChevronDown size={15} className="work-chevron" />
@@ -125,7 +127,7 @@ function WorkPanel({ project, id }: { project: Project; id: string }) {
         </div>
         <button
           type="button"
-          className="btn small danger"
+          className="btn small stopper"
           disabled={stopping}
           onClick={() => {
             setStopping(true);

@@ -91,7 +91,7 @@ pub fn start(app: &AppRef) {
 
 /// The file that tells the Chief's CLI where Hersir Slim's own tools are. It adds to the user's MCP servers.
 pub fn mcp_config(app: &AppRef) -> PathBuf {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "hersir-slim".into());
+    let exe = app.exe.display().to_string();
     let env: serde_json::Map<String, serde_json::Value> = app.session_env().into_iter().map(|(k, v)| (k, json!(v))).collect();
     let config = json!({ "mcpServers": { "hersir-slim": { "command": exe, "args": ["mcp"], "env": env } } });
     let path = app.paths.mcp_config();
@@ -192,6 +192,10 @@ impl Stream {
                 }
                 self.done = self.text();
                 self.current.clear();
+                if let Some(id) = self.id {
+                    chat::save_text(&self.app.db, id, &self.done);
+                    self.saved = Instant::now();
+                }
             }
             _ => {}
         }
@@ -275,6 +279,7 @@ async fn turn(app: &AppRef, inputs: Vec<Input>) {
                 model: model.clone(),
                 effort: effort.clone(),
                 mcp_config: Some(mcp_config(app)),
+                wait_for_mcp: Some("hersir-slim".into()),
                 allowed_tools: vec!["mcp__hersir-slim".into()],
                 add_dirs: vec![app.paths.uploads()],
                 env: app.session_env(),

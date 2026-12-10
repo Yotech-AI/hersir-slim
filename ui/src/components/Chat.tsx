@@ -22,6 +22,7 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const lastTop = useRef(0);
   const held = useRef<{ height: number; top: number } | null>(null);
   const [away, setAway] = useState(false);
 
@@ -68,10 +69,14 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
   const onScroll = useCallback(() => {
     const el = scroller.current;
     if (!el) return;
-    const atLatest = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR;
-    stick.current = atLatest;
-    setAway(!atLatest);
-    if (el.scrollTop < 400) older();
+    const top = el.scrollTop;
+    // Only the reader moving up lets go of the newest message. A scroll event can also be the
+    // echo of our own pinning, looked at after the sizes changed once more: that one must not count.
+    if (el.scrollHeight - top - el.clientHeight < NEAR) stick.current = true;
+    else if (top < lastTop.current - 1) stick.current = false;
+    lastTop.current = top;
+    setAway(!stick.current);
+    if (top < 400) older();
   }, [older]);
 
   // A chat shorter than the window cannot be scrolled to its top, so older messages are fetched here.

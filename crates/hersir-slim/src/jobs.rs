@@ -100,6 +100,8 @@ pub struct Ask {
     pub attachments: Vec<PathBuf>,
     pub new_job: bool,
     pub title: Option<String>,
+    /// Start a new job even though the folder holds changes nobody committed.
+    pub with_changes: bool,
 }
 
 fn compose(ask: &Ask) -> String {
@@ -155,6 +157,16 @@ pub fn ask(app: &AppRef, project: &Project, ask: Ask) -> Result<String> {
             )
         }
         None => {
+            // A new job starts a new branch. Work in the folder that isn't committed is somebody's; don't sweep it along.
+            let loose = git::changes(&project.folder, 6).into_iter().filter(|l| !l.starts_with("??")).collect::<Vec<_>>();
+            if !loose.is_empty() && !ask.with_changes {
+                anyhow::bail!(
+                    "{} has changes that aren't committed ({}), and a new job starts a new branch. Ask the user whether to commit or stash them first; to start anyway and have the coordinator deal with them, call again with with_changes: true.",
+                    project.name, loose.join(", "));
+            }
+            let message = if loose.is_empty() { message } else {
+                format!("{message}\n\n[From the program] The folder holds uncommitted changes that are not yours ({}). Before anything else, put them aside with `git stash push -m \"before this Hersir job\"`, so they are not lost and not mixed into your commits, and say in your summary that the user gets them back with `git stash pop`.", loose.join(", "))
+            };
             let title = ask.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| {
                 let from = ask.user_message.as_deref().filter(|u| !u.trim().is_empty()).unwrap_or(&ask.instructions);
                 from.trim().lines().next().unwrap_or("Job").chars().take(70).collect()

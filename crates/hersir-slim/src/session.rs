@@ -131,6 +131,8 @@ pub async fn run(app: &AppRef, spec: RunSpec, mut on_event: impl FnMut(&TurnEven
         app.progress.lock().unwrap().remove(&pid);
     }
     app.db.exec("UPDATE questions SET status = 'gone' WHERE turn_key = ?1 AND status = 'open'", [&spec.key]);
+    let mut outcome = outcome;
+    settle_usage(app, &mut outcome);
     let u = &outcome.usage;
     app.db.exec(
         "UPDATE runs SET ended_at = ?2, ok = ?3, model = COALESCE(?4, model), session_id = COALESCE(?5, session_id),
@@ -141,6 +143,28 @@ pub async fn run(app: &AppRef, spec: RunSpec, mut on_event: impl FnMut(&TurnEven
     );
     app.state_changed();
     outcome
+}
+
+/// Claude Code reports a turn's own tokens per turn, but its per-model totals and its cost for the session as a
+/// whole: a continued session repeats what its earlier turns used. Sub-agents' tokens and the cost of this turn are
+/// therefore the difference with what the session had reported before, which is kept per session.
+fn settle_usage(app: &AppRef, outcome: &mut Outcome) {
+    let u = &mut outcome.usage;
+    let Some(session) = outcome.session_id.as_deref().filter(|_| u.measured) else { return };
+    let key = format!("usage.{session}");
+    let before: (i64, i64, i64, f64) = app.db.kv_get(&key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+    let (all_in, all_out, all_cached) = u.session_total;
+    let cost = u.cost.unwrap_or(0.0);
+    app.db.kv_set(&key, &serde_json::json!([all_in, all_out, all_cached, cost]).to_string());
+    // Totals that went down, or that grew by less than this turn used itself, are not running totals.
+    let running = all_in >= before.0 && all_out >= before.1 && all_cached >= before.2 && cost >= before.3 && all_out - before.1 >= u.output;
+    let (b_in, b_out, b_cached, b_cost) = if running { before } else { (0, 0, 0, 0.0) };
+    u.sub_input = (all_in - b_in - u.input).max(0);
+    u.sub_output = (all_out - b_out - u.output).max(0);
+    u.sub_cached = (all_cached - b_cached - u.cached).max(0);
+    if u.cost.is_some() {
+        u.cost = Some((cost - b_cost).max(0.0));
+    }
 }
 
 /// True when the CLI says the session to continue isn't there (cleared, another computer, another account).

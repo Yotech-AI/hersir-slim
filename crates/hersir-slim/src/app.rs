@@ -52,6 +52,8 @@ pub struct App {
     pub models: Mutex<Vec<ModelOption>>,
     /// Projects' switches, read at most every few seconds.
     pub switch_cache: Mutex<HashMap<i64, (Instant, Switches, Vec<String>)>>,
+    /// This program's own file, as it was when the program started (a later rebuild must not change it).
+    pub exe: PathBuf,
     /// Set when the program is asked to stop.
     pub quit: AtomicBool,
     dirty: AtomicBool,
@@ -91,6 +93,7 @@ impl App {
             driving: Mutex::new(HashSet::new()),
             models: Mutex::new(Vec::new()),
             switch_cache: Mutex::new(HashMap::new()),
+            exe: own_exe(),
             quit: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
         });
@@ -159,6 +162,16 @@ impl App {
     /// Sends `control` to the running turn `key`. False when no such turn runs.
     pub fn control(&self, key: &str, control: Control) -> bool {
         self.turns.lock().unwrap().get(key).is_some_and(|t| t.control.send(control).is_ok())
+    }
+}
+
+/// Where this program's file is. Linux adds " (deleted)" when the file was replaced after the start; the new file
+/// at the same place is the one to run then.
+fn own_exe() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hersir-slim"));
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(clean) => PathBuf::from(clean),
+        None => exe,
     }
 }
 

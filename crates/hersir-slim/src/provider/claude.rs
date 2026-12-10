@@ -126,6 +126,7 @@ pub fn usage(result: &Value, model: Option<String>) -> Usage {
         cost: result.get("total_cost_usd").and_then(Value::as_f64),
         measured: true,
         model: model.or(top.map(|(_, m)| m)),
+        session_total: (all_in, all_out, all_cached),
     }
 }
 
@@ -225,14 +226,59 @@ pub async fn run_turn(
         let _ = stderr.read_to_string(&mut s).await;
         s
     });
-    if stdin.write_all(INIT.as_bytes()).await.is_err() || stdin.write_all(user_line(&spec.prompt).as_bytes()).await.is_err() {
+    let mut lines = BufReader::new(stdout).lines();
+    let mut started = stdin.write_all(INIT.as_bytes()).await.is_ok() && stdin.flush().await.is_ok();
+    if let (true, Some(server)) = (started, spec.wait_for_mcp.as_deref()) {
+        // Claude Code connects MCP servers in the background. A message sent before ours is connected would find the
+        // Chief without its tools, so ask until it is there. A server that can't start is said plainly.
+        let ask = "{\"type\":\"control_request\",\"request_id\":\"hersir-mcp\",\"request\":{\"subtype\":\"mcp_status\"}}\n";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut asked = tokio::time::Instant::now() - Duration::from_secs(1);
+        loop {
+            if asked.elapsed() >= Duration::from_millis(250) {
+                asked = tokio::time::Instant::now();
+                if stdin.write_all(ask.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    started = false;
+                    break;
+                }
+            }
+            let line = match tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await {
+                Err(_) if tokio::time::Instant::now() > deadline => break,
+                Err(_) => continue,
+                Ok(Ok(Some(line))) => line,
+                Ok(_) => {
+                    started = false;
+                    break;
+                }
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if v.pointer("/response/request_id").and_then(Value::as_str) != Some("hersir-mcp") {
+                continue;
+            }
+            if v.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
+                break; // this Claude Code can't say; go on and hope
+            }
+            let ours = v.pointer("/response/response/mcpServers").and_then(Value::as_array)
+                .and_then(|all| all.iter().find(|s| s.get("name").and_then(Value::as_str) == Some(server)));
+            match ours.and_then(|s| s.get("status")).and_then(Value::as_str) {
+                Some("connected") => break,
+                Some("failed") => {
+                    let _ = child.start_kill();
+                    let why = ours.and_then(|s| s.get("error")).and_then(Value::as_str).unwrap_or("it gave no reason");
+                    return fail(format!("Claude Code couldn't start Hersir Slim's own tools ({why}). Restart Hersir Slim with `hersir-slim stop` and `hersir-slim open`."));
+                }
+                _ if tokio::time::Instant::now() > deadline => break,
+                _ => {}
+            }
+        }
+    }
+    if !started || stdin.write_all(user_line(&spec.prompt).as_bytes()).await.is_err() {
         let _ = child.start_kill();
-        let err = stderr_text.await.unwrap_or_default();
+        let err = tokio::time::timeout(Duration::from_secs(2), stderr_text).await.ok().and_then(Result::ok).unwrap_or_default();
         return fail(plain_error(&err, "Claude Code stopped before it read the message."));
     }
     let _ = stdin.flush().await;
 
-    let mut lines = BufReader::new(stdout).lines();
     let mut session_id = None;
     let mut model = None;
     let mut pending: std::collections::HashMap<String, Value> = Default::default();

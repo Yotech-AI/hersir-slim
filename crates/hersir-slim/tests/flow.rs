@@ -193,6 +193,12 @@ async fn a_request_goes_from_the_chat_to_a_checked_pull_request() {
         ("General".into(), "chief".into(), 2),
     ]);
 
+    // A continued session reports running totals; each run is counted for what it used itself.
+    let per_run = w.app.db.all("SELECT role, sub_input_tokens, sub_agents, CAST(round(cost_usd * 1000) AS INTEGER) FROM runs ORDER BY id", [], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+    });
+    assert_eq!(per_run, vec![("chief".into(), 0, 0, 11), ("coordinator".into(), 80, 2, 11), ("tester".into(), 0, 0, 11), ("coordinator".into(), 0, 0, 11), ("chief".into(), 0, 0, 11)]);
+
     // Merged on the remote: the next look finds it.
     let bare = w.root.join("shop-web.git").display().to_string();
     sh(&w.root, &["--git-dir", &bare, "update-ref", "refs/heads/main", "refs/heads/hersir/job"]);
@@ -485,4 +491,102 @@ async fn the_local_api_answers_only_its_own_page_with_the_token() {
     assert_eq!(w.http("POST", "/api/tool/get_project", Some(&t), &[], Some(json!({ "project": "nope" }))).await.0, 400);
     // The page itself needs no token; a file does.
     assert_eq!(w.http("GET", "/api/uploads/u1", None, &[], None).await.0, 401);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_wait_their_turn_and_none_is_lost() {
+    let w = World::new().await;
+    w.scenario(json!({ "chief": [ { "sleep": 0.6, "text": "One." }, { "text": "Two and three." } ] }));
+    chief::say(&w.app, "first", &[]);
+    w.until("the Chief to be busy", || w.app.turn_running("chief")).await;
+    chief::say(&w.app, "second", &[]);
+    chief::say(&w.app, "third", &[]);
+    assert_eq!(state::json(&w.app)["chief"], json!({ "busy": true, "provider": "claude", "model": null, "effort": null, "waiting": 2 }));
+    w.settled().await;
+    let calls = w.calls_of("chief");
+    assert_eq!(calls.len(), 2, "what waited goes into one turn together");
+    assert!(calls[0]["prompt"].as_str().unwrap().ends_with("first"));
+    assert_eq!(calls[1]["prompt"], "second\n\nthird");
+    assert_eq!(w.chat().iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), vec!["first", "second", "third", "One.", "Two and three."]);
+
+    // Stopping the Chief mid-answer says so, and the chat goes on.
+    w.scenario(json!({ "chief": [ {}, {}, { "before": "Let me look.", "sleep": 20 }, { "text": "Back." } ] }));
+    chief::say(&w.app, "look into it", &[]);
+    w.until("the answer to start", || w.chat().last().unwrap().1 == "Let me look.").await;
+    assert_eq!(w.http("POST", "/api/chief/stop", Some(&w.app.token), &[], None).await.1["stopping"], true);
+    w.settled().await;
+    let chat = w.chat();
+    assert_eq!(chat[chat.len() - 2..], [("chief".to_string(), "Let me look.".to_string()), ("note".to_string(), "Stopped.".to_string())]);
+    chief::say(&w.app, "and now?", &[]);
+    w.settled().await;
+    assert_eq!(w.chat().last().unwrap().1, "Back.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trouble_with_the_cli_is_said_in_plain_words() {
+    // Claude Code isn't installed.
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::open_with(Paths::in_dir(dir.path()), Some(PathBuf::from("/nowhere/claude"))).unwrap();
+    chief::start(&app);
+    chief::say(&app, "hi", &[]);
+    let start = Instant::now();
+    while chat::list(&app.db, None, 10, None).0.len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let note = chat::list(&app.db, None, 10, None).0.pop().unwrap();
+    assert_eq!((note.speaker.as_str(), note.text.as_str()), ("note", "The Chief couldn't finish its answer. /nowhere/claude isn't there"));
+
+    // It is there, but not signed in: its own words are passed on, for the Chief and for a coordinator.
+    let w = World::new().await;
+    // (First: Claude Code can't start Hersir Slim's own tools. The Chief's turn doesn't go on without them.)
+    std::fs::create_dir_all(w.root.join("home/fake")).unwrap();
+    std::fs::write(w.root.join("home/fake/mcp-status"), "failed").unwrap();
+    chief::say(&w.app, "anyone?", &[]);
+    w.settled().await;
+    assert!(w.chat().last().unwrap().1.contains("couldn't start Hersir Slim's own tools (ENOENT)"), "{:?}", w.chat());
+    assert!(w.calls().is_empty());
+    std::fs::remove_file(w.root.join("home/fake/mcp-status")).unwrap();
+    let p = w.project("shop", false, None);
+    w.scenario(json!({ "chief": [ { "error": "Not logged in · Please run /login" }, { "tools": [ask("shop", "new")] }, {} ], "coordinator": [ { "error": "Not logged in · Please run /login" } ] }));
+    chief::say(&w.app, "hi", &[]);
+    w.settled().await;
+    assert_eq!(w.chat().last().unwrap(), &("note".to_string(), "The Chief couldn't finish its answer. Not logged in · Please run /login".to_string()));
+    chief::say(&w.app, "shop: add search", &[]);
+    w.settled().await;
+    assert_eq!(w.job(&p).status, "failed");
+    assert!(w.calls_of("chief").last().unwrap()["prompt"].as_str().unwrap().contains("the coordinator's session failed. Not logged in · Please run /login"));
+    assert_eq!(usage::rows(&w.app.db, 0, i64::MAX).iter().find(|r| r.role == "coordinator").map(|r| r.runs), Some(1), "a failed run is still counted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_and_loose_changes_dont_lose_work() {
+    let w = World::new().await;
+    let p = w.project("shop", false, Some("- testing: off\n"));
+    // The program stopped while a coordinator was working: the job waits, and the Chief is told.
+    w.app.db.exec("INSERT INTO jobs(project_id, title, request, status, branch, created_at, updated_at) VALUES (?1, 'Search', 'add search', 'working', 'hersir/search', 0, 0)", [p.id]);
+    jobs::recover(&w.app);
+    assert_eq!(w.job(&p).status, "waiting_user");
+    w.settled().await;
+    let told = w.calls_of("chief")[0]["prompt"].as_str().unwrap().to_string();
+    assert!(told.contains("restarted while work was under way: shop · job #1 \"Search\""), "{told}");
+
+    // Somebody's uncommitted work is in the folder: a new job is refused with the reason, and can be forced.
+    std::fs::write(p.folder.join("README.md"), "# mine, not committed\n").unwrap();
+    let new = |extra: Value| {
+        let mut args = json!({ "project": "shop", "instructions": "Add a cart.", "job": "new" });
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        tools::call(&w.app, "ask_coordinator", &args)
+    };
+    let refused = new(json!({})).unwrap_err().to_string();
+    assert!(refused.contains("changes that aren't committed ( M README.md)") && refused.contains("with_changes"), "{refused}");
+    assert_eq!(jobs::recent(&w.app.db, p.id, 10).len(), 1);
+    // A follow-up on the job in progress is not refused: the changes may be its own.
+    assert!(tools::call(&w.app, "ask_coordinator", &json!({ "project": "shop", "instructions": "Go on.", "job": "continue" })).unwrap().contains("follow-up on job #1"));
+    w.settled().await;
+    std::fs::write(p.folder.join("README.md"), "# mine again\n").unwrap();
+    assert!(new(json!({ "with_changes": true })).unwrap().contains("started on job #2"));
+    w.settled().await;
+    let first = w.calls_of("coordinator").into_iter().find(|c| c["prompt"].as_str().unwrap().starts_with("New job #2")).expect("job #2 started");
+    assert!(first["prompt"].as_str().unwrap().contains("uncommitted changes that are not yours") && first["prompt"].as_str().unwrap().contains("git stash push"));
 }

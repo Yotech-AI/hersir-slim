@@ -83,12 +83,17 @@ threading.Thread(target=read_stdin, daemon=True).start()
 
 
 def finish(text, is_error=False, sub_agents=0):
+    """Like Claude Code: the turn's own usage per turn, the per-model totals and the cost summed over the session."""
     usage = {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 0}
-    models = {"fake-opus": {"inputTokens": 100, "outputTokens": 20, "cacheReadInputTokens": 1000, "cacheCreationInputTokens": 0, "costUSD": 0.01}}
-    if sub_agents:
-        models["fake-haiku"] = {"inputTokens": 40 * sub_agents, "outputTokens": 5 * sub_agents, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.001}
+    totals = os.path.join(DIR, f"totals-{SESSION}.json")
+    t = json.load(open(totals)) if os.path.exists(totals) else {"opus": 0, "haiku": 0, "cost": 0}
+    t = {"opus": t["opus"] + 1, "haiku": t["haiku"] + sub_agents, "cost": t["cost"] + 0.011}
+    json.dump(t, open(totals, "w"))
+    models = {"fake-opus": {"inputTokens": 100 * t["opus"], "outputTokens": 20 * t["opus"], "cacheReadInputTokens": 1000 * t["opus"], "cacheCreationInputTokens": 0}}
+    if t["haiku"]:
+        models["fake-haiku"] = {"inputTokens": 40 * t["haiku"], "outputTokens": 5 * t["haiku"], "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
     emit({"type": "result", "subtype": "error_during_execution" if is_error else "success", "is_error": is_error, "result": text,
-          "session_id": SESSION, "usage": usage, "modelUsage": models, "total_cost_usd": 0.011, "subagent_stats": {"spawned": sub_agents}})
+          "session_id": SESSION, "usage": usage, "modelUsage": models, "total_cost_usd": t["cost"], "subagent_stats": {"spawned": sub_agents}})
     sys.exit(0)
 
 
@@ -122,6 +127,9 @@ def turn(prompt):
         sys.stderr.write(f"No conversation found with session ID: {SESSION}\n")
         sys.exit(1)
     emit({"type": "system", "subtype": "init", "session_id": SESSION, "model": "fake-opus"})
+    if step.get("error"):
+        log(entry)
+        finish(step["error"], is_error=True)
     if step.get("before"):
         say(step["before"])
     for i in range(step.get("sub_agents", 0)):
@@ -202,5 +210,9 @@ while True:
         emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {"models": [
             {"value": "opus", "displayName": "Fake Opus", "description": "The big one", "supportedEffortLevels": ["low", "high"]},
             {"value": "haiku", "displayName": "Fake Haiku", "description": "The quick one"}]}}})
+    elif msg.get("type") == "control_request" and msg["request"].get("subtype") == "mcp_status":
+        status = open(os.path.join(DIR, "mcp-status")).read().strip() if os.path.exists(os.path.join(DIR, "mcp-status")) else "connected"
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {"mcpServers": [
+            {"name": "trello", "status": "pending"}, {"name": "hersir-slim", "status": status, "error": "ENOENT" if status == "failed" else None}]}}})
     elif msg.get("type") == "user":
         turn("".join(b.get("text", "") for b in msg["message"]["content"]))
