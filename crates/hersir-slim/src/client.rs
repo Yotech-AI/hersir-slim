@@ -14,6 +14,15 @@ pub struct Client {
 impl Client {
     /// The running program, when there is one.
     pub fn find(paths: &Paths) -> Option<Client> {
+        // The running program holds this lock. When nobody does, none runs, whatever an old port file says: the
+        // token is never sent to a stranger that happens to listen on that port.
+        if let Ok(lock) = std::fs::OpenOptions::new().write(true).open(paths.data.join("lock")) {
+            if lock.try_lock().is_ok() {
+                let _ = lock.unlock();
+                let _ = std::fs::remove_file(paths.port_file());
+                return None;
+            }
+        }
         let port = std::fs::read_to_string(paths.port_file()).ok()?.trim().parse().ok()?;
         let token = std::fs::read_to_string(paths.token_file()).ok()?.trim().to_string();
         let c = Client { port, token };
@@ -44,8 +53,12 @@ impl Client {
         bail!("Hersir Slim didn't start. Its log is {}.", paths.logs().join("serve.log").display())
     }
 
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/#t={}", self.port, self.token)
+    /// The page's address with a one-time code in it, good for a minute. The page trades the code for the token,
+    /// so the token itself is never in an address or on a command line.
+    pub fn url(&self) -> Result<String> {
+        let code = self.post("/api/door", &Value::Null)?;
+        let code = code["code"].as_str().ok_or_else(|| anyhow!("Hersir Slim gave no address to open."))?;
+        Ok(format!("http://127.0.0.1:{}/#c={code}", self.port))
     }
 
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value> {

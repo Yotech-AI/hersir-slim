@@ -25,11 +25,45 @@ export function readToken(): string | null {
     return token;
   }
   try {
-    token = localStorage.getItem(KEY);
+    token = localStorage.getItem(KEY) ?? token;
   } catch {
-    token = null;
+    /* private mode: the key of this page, when it has one */
   }
   return token;
+}
+
+/** Whether the address carries a one-time code from `hersir-slim open` (`#c=<code>`). */
+export function hasCode(): boolean {
+  return /(?:^#|&)c=[^&]/.test(location.hash);
+}
+
+/**
+ * Trades the one-time code in the address for the key and remembers it. The code works once and for a minute, so
+ * it is worth nothing in a process list or a browser's history; the key itself never appears in an address.
+ */
+export async function enter(): Promise<void> {
+  const match = /(?:^#|&)c=([^&]*)/.exec(location.hash);
+  if (!match || !match[1]) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  try {
+    const response = await fetch('api/enter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: decodeURIComponent(match[1]) }),
+      cache: 'no-store',
+    });
+    if (!response.ok) return; // an old code: the remembered key, when there is one, still opens the page
+    const given = ((await response.json()) as { token?: unknown }).token;
+    if (typeof given !== 'string' || !given) return;
+    token = given;
+    try {
+      localStorage.setItem(KEY, given);
+    } catch {
+      /* private mode: it lives for this page only */
+    }
+  } catch {
+    /* the program isn't answering; the page says so itself */
+  }
 }
 
 export function setRefusedHandler(handler: () => void) {
@@ -38,12 +72,6 @@ export function setRefusedHandler(handler: () => void) {
 
 export function authHeader(): Record<string, string> {
   return { Authorization: `Bearer ${token ?? ''}` };
-}
-
-/** An upload's address with the key in it, for `<img>` and links, which cannot send a header. */
-export function withToken(url: string): string {
-  if (!token) return url;
-  return url + (url.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(token);
 }
 
 export class ApiError extends Error {

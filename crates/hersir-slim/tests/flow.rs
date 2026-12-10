@@ -806,14 +806,25 @@ async fn the_local_api_answers_only_its_own_page_with_the_token() {
     assert_eq!((code, r["text"].as_str()), (200, Some("Saved the note user.")));
     assert!(w.http("POST", "/api/tool/get_chief_brief", Some(&t), &[], Some(json!({}))).await.1["text"].as_str().unwrap().contains("- user: Likes small pull requests."));
     assert_eq!(w.http("POST", "/api/tool/get_project", Some(&t), &[], Some(json!({ "project": "nope" }))).await.0, 400);
-    // The page itself needs no token; a file does. A picture can't send a header, so there the token may be in the address.
-    assert_eq!(w.http("GET", "/api/uploads/u1", None, &[], None).await.0, 401);
+    // The page itself needs no token. A file's address is its own key (a picture can't send a header): its id
+    // can't be guessed, and the token is never in an address.
+    assert_eq!(w.http("GET", "/api/uploads/u1", None, &[], None).await.0, 404);
     let file = chat::save_upload(&w.app, "shot.png", b"not really a picture").unwrap();
     let address = file["url"].as_str().unwrap().to_string();
-    assert_eq!(w.http("GET", &address, Some(&t), &[], None).await.0, 200);
-    assert_eq!(w.http("GET", &format!("{address}?t={t}"), None, &[], None).await.0, 200);
-    assert_eq!(w.http("GET", &format!("{address}?t=wrong"), None, &[], None).await.0, 401);
-    assert_eq!(w.http("GET", &format!("/api/state?t={t}"), None, &[], None).await.0, 401, "only files take the token in the address");
+    assert!(address.len() > "/api/uploads/".len() + 30, "{address}");
+    assert_eq!(w.http("GET", &address, None, &[], None).await.0, 200);
+    assert_eq!(w.http("GET", &address, None, &[("Origin", "https://evil.example")], None).await.0, 403);
+    assert_eq!(w.http("GET", &format!("/api/state?t={t}"), None, &[], None).await.0, 401, "the token doesn't work from an address");
+    // `hersir-slim open` puts a one-time code in the address; the page trades it for the token, once.
+    let (code, door) = w.http("POST", "/api/door", Some(&t), &[], None).await;
+    assert_eq!(code, 200);
+    assert_eq!(w.http("POST", "/api/door", None, &[], None).await.0, 401);
+    let body = json!({ "code": door["code"] });
+    assert_eq!(w.http("POST", "/api/enter", None, &[("Origin", "https://evil.example")], Some(body.clone())).await.0, 403);
+    let (code, entered) = w.http("POST", "/api/enter", None, &[], Some(body.clone())).await;
+    assert_eq!((code, entered["token"].as_str()), (200, Some(t.as_str())));
+    assert_eq!(w.http("POST", "/api/enter", None, &[], Some(body)).await.0, 401, "a code works once");
+    assert_eq!(w.http("POST", "/api/enter", None, &[], Some(json!({ "code": "guess" }))).await.0, 401);
 }
 
 #[tokio::test(flavor = "multi_thread")]

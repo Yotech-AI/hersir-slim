@@ -71,16 +71,18 @@ fn run(command: Command, paths: &Paths) -> anyhow::Result<()> {
     match command {
         Command::Open { print, browser } => {
             let c = Client::find_or_start(paths)?;
+            let url = c.url()?;
             if print {
-                println!("{}", c.url());
+                println!("{url}");
+                eprintln!("(This address works once, within a minute. After that the browser remembers the way in.)");
                 return Ok(());
             }
             let quiet = |cmd: &mut std::process::Command| cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok();
             // A window of its own, without tabs or an address bar, when a Chromium-family browser is installed.
             let own_window = !browser && ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "brave", "brave-browser", "microsoft-edge"]
-                .iter().filter_map(|b| which::which(b).ok()).any(|b| quiet(std::process::Command::new(b).arg(format!("--app={}", c.url()))));
-            if !own_window && !quiet(std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(c.url())) {
-                println!("Open this address in your browser: {}", c.url());
+                .iter().filter_map(|b| which::which(b).ok()).any(|b| quiet(std::process::Command::new(b).arg(format!("--app={url}"))));
+            if !own_window && !quiet(std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&url)) {
+                println!("Open this address in your browser within a minute: {url}");
             } else {
                 println!("Hersir Slim is open. (Its address, should you need it: `hersir-slim open --print`.)");
             }
@@ -113,7 +115,7 @@ fn run(command: Command, paths: &Paths) -> anyhow::Result<()> {
         Command::Say { text } => {
             let c = Client::find_or_start(paths)?;
             c.post("/api/messages", &json!({ "text": text.join(" ") }))?;
-            println!("Sent. The Chief answers in the chat: {}", c.url());
+            println!("Sent. The Chief answers in the chat (`hersir-slim open` shows it).");
         }
         Command::Stop => match Client::find(paths) {
             None => println!("Hersir Slim isn't running."),

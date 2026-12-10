@@ -129,7 +129,8 @@ pub fn save_upload(app: &App, name: &str, bytes: &[u8]) -> Result<Value> {
     let clean: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect();
     let clean = clean.trim_matches(['.', '-']).to_string();
     let clean = if clean.is_empty() { "file".to_string() } else { clean };
-    let id = format!("u{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    // The id is also the file's key: whoever has its address can read it (a picture can't send the token).
+    let id = format!("u{}", uuid::Uuid::new_v4().simple());
     let path = app.paths.uploads().join(format!("{id}-{clean}"));
     std::fs::write(&path, bytes)?;
     let u = Upload { id: id.clone(), name: name.to_string(), path: path.clone(), kind: kind_of(name).to_string() };

@@ -1,6 +1,5 @@
 import { memo, useState } from 'react';
 import { Check, Copy, FileText, RotateCcw, X } from 'lucide-react';
-import { withToken } from '../api';
 import { copyText, when, whenExact } from '../format';
 import { splitMentions, splitNames } from '../mentions';
 import { dropMessage, retryMessage, type Outgoing } from '../store';
@@ -35,11 +34,11 @@ function Attachments({ list }: { list: Attachment[] }) {
     <div className="attached">
       {list.map((a) =>
         a.kind === 'image' ? (
-          <a key={a.id} className="attached-image" href={withToken(a.url)} target="_blank" rel="noreferrer" title={a.name}>
-            <img src={withToken(a.url)} alt={a.name} />
+          <a key={a.id} className="attached-image" href={a.url} target="_blank" rel="noreferrer" title={a.name}>
+            <img src={a.url} alt={a.name} />
           </a>
         ) : (
-          <a key={a.id} className="attached-file" href={withToken(a.url)} target="_blank" rel="noreferrer" title={a.name}>
+          <a key={a.id} className="attached-file" href={a.url} target="_blank" rel="noreferrer" title={a.name}>
             <FileText size={15} />
             <span>{a.name}</span>
           </a>

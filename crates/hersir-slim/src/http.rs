@@ -66,13 +66,17 @@ async fn guard(State(app): State<AppRef>, req: Request, next: Next) -> Response 
     if header(header::HOST).is_some_and(|h| !ours(h)) || header(header::ORIGIN).is_some_and(|o| !ours(o)) {
         return ApiError(StatusCode::FORBIDDEN, "This address only answers its own page.".into()).into_response();
     }
+    // The one call without the token: the page trades the one-time code from `hersir-slim open` for it.
+    if req.method() == axum::http::Method::POST && matches!(req.uri().path(), "/enter" | "/api/enter") {
+        return next.run(req).await;
+    }
+    // A file's address is its own key: the id in it can't be guessed, and a picture can't send a header. So the
+    // token never has to appear in an address.
+    if req.method() == axum::http::Method::GET && ["/uploads/", "/api/uploads/"].iter().any(|at| req.uri().path().starts_with(at)) {
+        return next.run(req).await;
+    }
     let bearer = header(header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "));
-    // An <img> can't send a header, so a file may be asked for with the token in its address.
-    // (Under `/api` this sees the path without that part.)
-    let path = req.uri().path();
-    let in_query = (path.starts_with("/uploads/") || path.starts_with("/api/uploads/")).then(|| req.uri().query()).flatten()
-        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("t=")));
-    if !bearer.or(in_query).is_some_and(|t| same(t, &app.token)) {
+    if !bearer.is_some_and(|t| same(t, &app.token)) {
         return ApiError(StatusCode::UNAUTHORIZED, "Open Hersir Slim with `hersir-slim open`.".into()).into_response();
     }
     next.run(req).await
@@ -247,6 +251,32 @@ async fn quit(State(app): State<AppRef>) -> Api {
     Ok(Json(json!({ "ok": true, "pid": std::process::id() })))
 }
 
+/// How long a one-time code from `hersir-slim open` can be traded for the token.
+const CODE_LIVES: Duration = Duration::from_secs(60);
+
+/// A one-time code for the page's address. The token itself never goes on a command line or into an address,
+/// where another user of this computer could read it from the process list.
+async fn door(State(app): State<AppRef>) -> Api {
+    let code = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let mut codes = app.codes.lock().unwrap_or_else(|e| e.into_inner());
+    codes.retain(|_, made| made.elapsed() < CODE_LIVES);
+    codes.insert(code.clone(), std::time::Instant::now());
+    Ok(Json(json!({ "code": code })))
+}
+
+#[derive(Deserialize)]
+struct Enter {
+    code: String,
+}
+
+async fn enter(State(app): State<AppRef>, Json(e): Json<Enter>) -> Api {
+    let made = app.codes.lock().unwrap_or_else(|e| e.into_inner()).remove(&e.code);
+    match made {
+        Some(made) if made.elapsed() < CODE_LIVES => Ok(Json(json!({ "token": app.token }))),
+        _ => Err(ApiError(StatusCode::UNAUTHORIZED, "That link was already used or is too old. Run `hersir-slim open` again.".into())),
+    }
+}
+
 async fn page(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let (path, file) = match Page::get(path) {
@@ -286,6 +316,8 @@ pub fn router(app: AppRef) -> Router {
         .route("/usage", get(get_usage))
         .route("/tool/:name", post(call_tool))
         .route("/quit", post(quit))
+        .route("/door", post(door))
+        .route("/enter", post(enter))
         .fallback(|| async { not_found("address") })
         .layer(DefaultBodyLimit::max(60 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), guard))

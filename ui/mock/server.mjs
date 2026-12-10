@@ -362,6 +362,7 @@ function scenario(name, now) {
 
 export function startMock(options = {}) {
   const token = options.token ?? process.env.MOCK_TOKEN ?? 'dev-token';
+  const codes = new Set();
   const speed = Number(options.speed ?? process.env.MOCK_SPEED ?? 28);
   const think = Number(options.think ?? process.env.MOCK_THINK ?? 1400);
   const quiet = options.quiet ?? false;
@@ -597,10 +598,17 @@ export function startMock(options = {}) {
       if (host !== req.headers.host) return fail(res, 403, 'This address may not call the program.');
     }
 
+    // The one-time code from `hersir-slim open` is traded for the key; this one call needs no key.
+    if (p === '/api/enter' && method === 'POST') {
+      const body = await readJson(req);
+      if (!codes.delete(String(body?.code ?? ''))) return fail(res, 401, 'That link was already used or is too old. Run `hersir-slim open` again.');
+      return send(res, 200, { token });
+    }
+
     const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
+    // A file's address is its own key: its id can't be guessed.
     const isUploadGet = method === 'GET' && p.startsWith('/api/uploads/');
-    const given = bearer ?? (isUploadGet ? url.searchParams.get('t') : null);
-    if (given !== token) return fail(res, 401, 'The key is missing or wrong. Open Hersir Slim with `hersir-slim open`.');
+    if (!isUploadGet && bearer !== token) return fail(res, 401, 'The key is missing or wrong. Open Hersir Slim with `hersir-slim open`.');
 
     if (p === '/__mock/reset' && method === 'POST') {
       const body = await readJson(req);
@@ -805,6 +813,12 @@ export function startMock(options = {}) {
       resolve({
         port,
         token,
+        /** A fresh one-time code, as `hersir-slim open` puts in the address. */
+        code: () => {
+          const code = 'code-' + Math.random().toString(36).slice(2);
+          codes.add(code);
+          return code;
+        },
         reset,
         /** Cuts every open event stream, as when the program restarts. */
         drop() {

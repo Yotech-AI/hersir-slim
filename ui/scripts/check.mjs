@@ -78,6 +78,19 @@ await check('without a key, and with a wrong one, one calm line shows', null, as
   await page.waitForSelector('.msg');
 });
 
+await check('a one-time code in the address opens the page, once', null, async (page) => {
+  mock.reset('default');
+  await page.goto(`${base}/#c=${mock.code()}`);
+  await page.waitForSelector('.msg');
+  expect(!page.url().includes('c='), 'the code stayed in the address');
+  // The same code again, in a browser that remembers nothing: it is spent.
+  const used = page.url();
+  await page.evaluate(() => localStorage.clear());
+  await page.goto(`${used}#c=spent-code`);
+  await page.reload();
+  await page.waitForSelector('.no-key');
+});
+
 await check('the first paint needs no data', null, async (page) => {
   mock.reset('default');
   await page.route('**/api/**', async (route) => {

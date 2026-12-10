@@ -33,6 +33,12 @@ impl Paths {
         for d in [&self.data, &self.config, &self.uploads(), &self.memory(), &self.chief_dir(), &self.logs()] {
             std::fs::create_dir_all(d)?;
         }
+        // The chat, the uploads and the token are the user's alone.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.data, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(())
     }
 

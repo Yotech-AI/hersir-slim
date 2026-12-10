@@ -4,7 +4,6 @@
 
 import DOMPurify from 'dompurify';
 import { Marked, Renderer, type Token, type TokenizerAndRendererExtension, type Tokens } from 'marked';
-import { withToken } from './api';
 import { highlight } from './highlight';
 import { nameAt } from './mentions';
 
@@ -62,7 +61,7 @@ marked.use({
     },
     // Nothing is fetched from the network: only the program's own uploads show as pictures.
     image({ href, text }: Tokens.Image) {
-      if (href.startsWith('/api/uploads/')) return `<img src="${escapeHtml(withToken(href))}" alt="${escapeHtml(text)}">`;
+      if (href.startsWith('/api/uploads/')) return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text)}">`;
       return `<a href="${escapeHtml(href)}">${escapeHtml(text || href)}</a>`;
     },
   },

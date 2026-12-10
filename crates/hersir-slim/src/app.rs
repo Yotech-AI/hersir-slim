@@ -49,6 +49,8 @@ pub struct App {
     /// Projects whose job is being driven right now.
     /// The projects whose job is being driven, each with that job's id.
     pub driving: Mutex<HashMap<i64, i64>>,
+    /// One-time codes that `hersir-slim open` puts in the page's address; the page trades one for the token.
+    pub codes: Mutex<HashMap<String, Instant>>,
     /// What waited for the user at the last timed check that woke the Chief; it isn't woken twice for the same.
     pub timer_seen: Mutex<String>,
     /// Projects whose job was told to stop while it waited for a place to work.
@@ -100,6 +102,7 @@ impl App {
             driving: Mutex::new(HashMap::new()),
             stop_asked: Mutex::new(HashSet::new()),
             timer_seen: Mutex::new(String::new()),
+            codes: Mutex::new(HashMap::new()),
             models: Mutex::new(Vec::new()),
             switch_cache: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
