@@ -521,7 +521,7 @@ pub async fn run_turn(
     };
     tracing::info!(
         "turn in {}{}: message sent after {:.1}s, first sign of life after {}, ended after {:.1}s",
-        spec.cwd.display(), if was_kept { " (process kept from the turn before)" } else { "" }, sent_after.as_secs_f32(),
+        spec.cwd.display(), if was_kept { " (its process was ready)" } else { "" }, sent_after.as_secs_f32(),
         first_sign.map(|d| format!("{:.1}s", d.as_secs_f32())).unwrap_or_else(|| "never".into()), clock.elapsed().as_secs_f32()
     );
 

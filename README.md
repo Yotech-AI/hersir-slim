@@ -147,7 +147,8 @@ calls from another website's page are refused.
 Checked by automated tests against a stand-in for Claude Code (`cargo test`), and by hand with the real Claude Code
 on throwaway repositories:
 
-- One chat with the Chief: streaming answers, attachments, `@project`, stop, search, clear.
+- One chat with the Chief: streaming answers, attachments, `@project`, stop, search, clear. The Chief's CLI
+  process is kept between messages and started when the page opens, so an answer begins in about a second.
 - Projects: add an existing checkout, clone, start from zero, pick up by `hersir.md`.
 - The job loop: coordinator, tester, pentester, three rounds, questions and answers, follow-ups while busy,
   push and pull request or merge as `hersir.md` says, merged seen on fetch.

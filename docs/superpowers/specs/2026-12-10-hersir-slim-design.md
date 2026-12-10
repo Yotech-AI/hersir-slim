@@ -523,8 +523,10 @@ says what works and what doesn't.
 9. **Merged work is recognised by content too**: when the commit is an ancestor of the default branch, or merging it
    would change nothing (a squash or rebase merge).
 10. **Memory refuses notes that look like a key or password.**
-11. **The Chief's turns are separate CLI runs** of the same session (a few seconds of start-up each), with Hersir
-    Slim's tools awaited before the message is sent. Keeping one process alive between turns is a later speed-up.
+11. **The Chief's CLI process is kept between messages** and started when the page opens, so an answer begins in
+    about a second instead of four. It is used again only while it would be started the same way (same session,
+    model, effort); a stopped or failed turn ends it, and so do 30 unused minutes. Coordinators' and testers'
+    processes end with each turn. Hersir Slim's own tools are awaited before a message is sent.
 12. **Time and tokens come from the CLI's own report.** A continued session reports running totals per model, so
     sub-agents' tokens and each turn's cost are taken as the difference with the turn before.
 13. **Not built yet:** edit of the computer's settings from the page (tell the Chief), a per-project picker, the
