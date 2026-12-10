@@ -118,14 +118,22 @@ fn run(command: Command, paths: &Paths) -> anyhow::Result<()> {
         Command::Stop => match Client::find(paths) {
             None => println!("Hersir Slim isn't running."),
             Some(c) => {
-                c.post("/api/quit", &json!({}))?;
-                for _ in 0..50 {
+                let said = c.post("/api/quit", &json!({}))?;
+                // Stopped is when the process is gone, not when it stops answering: it ends its sessions first.
+                let process = said["pid"].as_u64().map(|pid| std::path::PathBuf::from(format!("/proc/{pid}")));
+                let gone = || match &process {
+                    Some(p) if std::path::Path::new("/proc/self").exists() => !p.exists(),
+                    _ => Client::find(paths).is_none(),
+                };
+                let mut stopped = false;
+                for _ in 0..200 {
                     std::thread::sleep(Duration::from_millis(100));
-                    if Client::find(paths).is_none() {
+                    if gone() {
+                        stopped = true;
                         break;
                     }
                 }
-                println!("Stopped.");
+                println!("{}", if stopped { "Stopped." } else { "Hersir Slim was asked to stop but is still there. Look at its log, or end it yourself." });
             }
         },
         Command::Serve { .. } | Command::Mcp => unreachable!(),

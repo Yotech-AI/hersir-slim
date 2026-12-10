@@ -375,6 +375,9 @@ async fn drive(app: &AppRef, job_id: i64, first: String) {
 
         let out = coordinator_turn(app, &job, &prompt, &switches, &default_branch).await;
         if out.stopped {
+            if app.quit.load(std::sync::atomic::Ordering::Relaxed) {
+                return; // the program is stopping: the job keeps its state, and the next start picks it up
+            }
             return stopped(app, job_id);
         }
         if !out.ok {
@@ -459,6 +462,7 @@ async fn drive(app: &AppRef, job_id: i64, first: String) {
                     return rest(app, job_id, "waiting_user", &format!("{who}: {why} The work is at commit {} on branch `{}`. Tell the user, or ask the coordinator to report again to run the checks once more.",
                         short(&commit), job.branch.as_deref().unwrap_or("?")));
                 }
+                Checked::Stopped if app.quit.load(std::sync::atomic::Ordering::Relaxed) => return,
                 Checked::Stopped => return stopped(app, job_id),
             }
         }

@@ -31,10 +31,19 @@ pub async fn serve(paths: paths::Paths, port: u16) -> anyhow::Result<()> {
     }).await? {
         anyhow::bail!("Hersir Slim is already running at http://127.0.0.1:{}/", running.port);
     }
+    // One program per data folder: the lock is held for as long as this one runs.
+    paths.ensure()?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.data.join("lock"))?;
+    if lock.try_lock().is_err() {
+        anyhow::bail!("Hersir Slim is already running, or starting, on this data folder ({}).", paths.data.display());
+    }
     let app = app::App::open(paths)?;
     let (port, listener) = http::listen(&app, port).await?;
     app::write_private(&app.paths.port_file(), &port.to_string())?;
     chat::close_open(&app.db);
+    // What a program that was killed left open: nobody waits for those questions any more, and those runs ended.
+    app.db.exec("UPDATE questions SET status = 'gone' WHERE status = 'open'", []);
+    app.db.exec("UPDATE runs SET ended_at = started_at WHERE ended_at IS NULL", []);
     chief::start(&app);
     jobs::recover(&app);
     timer::start(&app);
@@ -67,12 +76,29 @@ pub async fn serve(paths: paths::Paths, port: u16) -> anyhow::Result<()> {
     });
     let port_file = app.paths.port_file();
     let result = http::serve(app.clone(), listener).await;
+    app.quit.store(true, Ordering::Relaxed);
+    // Sessions that are working are stopped, so nothing goes on in a project's folder after the program is gone.
+    // Their jobs keep their state: the next start finds them and tells the Chief.
+    let working: Vec<String> = app.turns.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+    for key in &working {
+        app.control(key, provider::Control::Stop);
+    }
+    for _ in 0..60 {
+        if app.turns.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     // Let the kept CLI processes end by themselves before the program goes.
     let kept: Vec<_> = app.live.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, live)| live).collect();
     for live in kept {
         live.close(false).await;
     }
-    let _ = std::fs::remove_file(port_file);
+    // The port file is this program's only while it still names this program's port.
+    if std::fs::read_to_string(&port_file).is_ok_and(|p| p.trim() == port.to_string()) {
+        let _ = std::fs::remove_file(port_file);
+    }
+    drop(lock);
     result
 }
 

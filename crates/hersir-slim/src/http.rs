@@ -149,7 +149,15 @@ async fn events(State(app): State<AppRef>) -> Sse<impl Stream<Item = Result<Even
     // A page that fell behind is told to fetch the state again.
     let live = BroadcastStream::new(app.bus.subscribe()).map(|m| m.unwrap_or_else(|_| json!({ "type": "state" })));
     let pings = IntervalStream::new(tokio::time::interval(Duration::from_secs(20))).map(|_| json!({ "type": "ping" }));
-    Sse::new(futures::stream::select(live, pings).map(|v| Ok(Event::default().data(v.to_string()))))
+    // The stream ends when the program stops; an open page must not keep it running.
+    let stopping = quitting(app.clone());
+    Sse::new(futures::stream::select(live, pings).map(|v| Ok(Event::default().data(v.to_string()))).take_until(Box::pin(stopping)))
+}
+
+async fn quitting(app: AppRef) {
+    while !app.quit.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 async fn chief_warm(State(app): State<AppRef>) -> Api {
@@ -236,7 +244,7 @@ async fn call_tool(State(app): State<AppRef>, Path(name): Path<String>, body: Op
 async fn quit(State(app): State<AppRef>) -> Api {
     app.quit.store(true, Ordering::Relaxed);
     app.publish(json!({ "type": "ping" }));
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "pid": std::process::id() })))
 }
 
 async fn page(uri: Uri) -> Response {
@@ -298,13 +306,15 @@ pub async fn listen(app: &AppRef, port: u16) -> anyhow::Result<(u16, tokio::net:
 }
 
 pub async fn serve(app: AppRef, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
-    let watch = app.clone();
-    axum::serve(listener, router(app))
-        .with_graceful_shutdown(async move {
-            while !watch.quit.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
-        .await?;
+    let server = std::future::IntoFuture::into_future(axum::serve(listener, router(app.clone())).with_graceful_shutdown(quitting(app.clone())));
+    // Requests under way get a moment to finish; a connection that stays open doesn't keep the program alive.
+    let patience = async {
+        quitting(app).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    };
+    tokio::select! {
+        served = server => served?,
+        _ = patience => {}
+    }
     Ok(())
 }
