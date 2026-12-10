@@ -32,6 +32,8 @@ pub struct Chief {
     pub waiting: AtomicUsize,
     /// The user's messages in the turn that runs now: what `ask_coordinator` carries along, word for word.
     pub current_user: Mutex<Vec<i64>>,
+    /// Goes up when the chat is cleared: a turn that began before belongs to the old chat and leaves nothing behind.
+    pub generation: std::sync::atomic::AtomicU64,
 }
 
 impl Default for Chief {
@@ -43,7 +45,7 @@ impl Default for Chief {
 impl Chief {
     pub fn new() -> Chief {
         let (tx, rx) = mpsc::unbounded_channel();
-        Chief { tx, rx: Mutex::new(Some(rx)), busy: AtomicBool::new(false), waiting: AtomicUsize::new(0), current_user: Mutex::new(Vec::new()) }
+        Chief { tx, rx: Mutex::new(Some(rx)), busy: AtomicBool::new(false), waiting: AtomicUsize::new(0), current_user: Mutex::new(Vec::new()), generation: std::sync::atomic::AtomicU64::new(0) }
     }
 
     fn send(&self, input: Input) {
@@ -318,6 +320,7 @@ async fn turn(app: &AppRef, inputs: Vec<Input>) {
         return;
     }
     let prompt = parts.join("\n\n");
+    let generation = app.chief.generation.load(Ordering::Relaxed);
 
     for attempt in 0..2 {
         let session = app.db.kv_get("chief.session").filter(|s| !s.is_empty());
@@ -341,15 +344,39 @@ async fn turn(app: &AppRef, inputs: Vec<Input>) {
             stream.discard();
             continue;
         }
+        if app.chief.generation.load(Ordering::Relaxed) != generation {
+            // The chat was cleared while this was answered: nothing of it stays, and its session isn't gone on with.
+            stream.discard();
+            break;
+        }
         if let Some(id) = outcome.session_id.as_deref().filter(|s| !s.is_empty()) {
             app.db.kv_set("chief.session", id);
         }
         stream.finish(&outcome);
+        if !outcome.ok || outcome.stopped {
+            // What the program had to report went into a turn that didn't end well. It isn't lost: it goes into the
+            // chat as it is, where the user reads it and the Chief finds it again.
+            let news: Vec<&str> = inputs.iter().filter_map(|i| if let Input::Event(t) = i { Some(t.as_str()) } else { None })
+                .filter(|t| !t.starts_with("Timed check")).collect();
+            if !news.is_empty() {
+                chat::post(app, "note", &format!("The Chief didn't get to pass this on, so here it is as the program reported it:\n\n{}", news.join("\n\n")), &[], false);
+            }
+        }
         break;
     }
 }
 
 /// Makes the Chief's next turn start a fresh session (after "Clear chat", or when its provider changes).
+/// The chat was cleared: the Chief's next turn starts a session that knows nothing of the old one. An answer that
+/// is being written right now is stopped; it belonged to the chat that is gone.
 pub fn fresh_session(app: &AppRef) {
+    app.chief.generation.fetch_add(1, Ordering::Relaxed);
     app.db.kv_del("chief.session");
+    app.control("chief", crate::provider::Control::Stop);
+    let kept = app.live.lock().unwrap_or_else(|e| e.into_inner()).remove("chief");
+    if let Some(kept) = kept {
+        tokio::spawn(async move {
+            kept.close(false).await;
+        });
+    }
 }

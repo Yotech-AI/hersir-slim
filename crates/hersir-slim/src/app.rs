@@ -49,6 +49,8 @@ pub struct App {
     /// Projects whose job is being driven right now.
     /// The projects whose job is being driven, each with that job's id.
     pub driving: Mutex<HashMap<i64, i64>>,
+    /// What waited for the user at the last timed check that woke the Chief; it isn't woken twice for the same.
+    pub timer_seen: Mutex<String>,
     /// Projects whose job was told to stop while it waited for a place to work.
     pub stop_asked: Mutex<HashSet<i64>>,
     /// Claude Code's models, as it last listed them.
@@ -97,6 +99,7 @@ impl App {
             claude_bin,
             driving: Mutex::new(HashMap::new()),
             stop_asked: Mutex::new(HashSet::new()),
+            timer_seen: Mutex::new(String::new()),
             models: Mutex::new(Vec::new()),
             switch_cache: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
@@ -151,6 +154,14 @@ impl App {
     /// What a session Hersir Slim starts needs to find this same program again.
     pub fn session_env(&self) -> Vec<(String, String)> {
         self.paths.home_override().map(|h| vec![("HERSIR_SLIM_HOME".to_string(), h.display().to_string())]).unwrap_or_default()
+    }
+
+    /// The environment of a session that is not the Chief's: it carries its role, so that `hersir-slim mcp` (when the
+    /// user has that among their own MCP servers) doesn't hand it the Chief's tools.
+    pub fn session_env_as(&self, role: &str) -> Vec<(String, String)> {
+        let mut env = self.session_env();
+        env.push((crate::mcp::ROLE.to_string(), role.to_string()));
+        env
     }
 
     pub fn publish(&self, event: Value) {

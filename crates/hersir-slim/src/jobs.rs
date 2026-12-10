@@ -299,7 +299,7 @@ async fn coordinator_turn(app: &AppRef, job: &Job, prompt: &str, switches: &Swit
                 model: project.model.clone(),
                 effort: project.effort.clone(),
                 add_dirs: vec![app.paths.uploads()],
-                env: app.session_env(),
+                env: app.session_env_as("coordinator"),
                 ..TurnSpec::default()
             },
             project: Some(project.clone()),
@@ -355,7 +355,7 @@ async fn check(app: &AppRef, project: &Project, job: &Job, role: &'static str, c
                 model: project.model.clone(),
                 effort: project.effort.clone(),
                 add_dirs: vec![app.paths.uploads()],
-                env: app.session_env(),
+                env: app.session_env_as(role),
                 ..TurnSpec::default()
             },
         };

@@ -33,13 +33,16 @@ fn inside<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest.find(&close).map(|end| &rest[..end]).unwrap_or(rest))
 }
 
-fn fields(body: &str, keys: &[&str]) -> Vec<(String, String)> {
+/// The block's fields. A line starts a field when it begins with one of `keys` that hasn't started yet and, for a
+/// field with fixed answers, carries one of them (`fits`). Every other line is text of the field before it: a
+/// summary that says "Status: all tests pass" stays a summary.
+fn fields(body: &str, keys: &[&str], fits: impl Fn(&str, &str) -> bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim();
         let key = trimmed.split_once(':').map(|(k, v)| (k.trim().trim_start_matches(['-', '*', ' ']).trim_matches('*').to_ascii_lowercase(), v.trim()));
         match key {
-            Some((k, v)) if keys.contains(&k.as_str()) => out.push((k, v.to_string())),
+            Some((k, v)) if keys.contains(&k.as_str()) && !out.iter().any(|(seen, _)| *seen == k) && fits(&k, v) => out.push((k, v.to_string())),
             _ => {
                 if let Some((_, v)) = out.last_mut() {
                     if !v.is_empty() {
@@ -56,6 +59,11 @@ fn fields(body: &str, keys: &[&str]) -> Vec<(String, String)> {
     out
 }
 
+/// A fixed answer as written: lower case, without the code marks or stars a model may put around it.
+fn word(v: &str) -> String {
+    v.trim().trim_matches(['`', '*']).trim().to_ascii_lowercase()
+}
+
 fn filled(v: &str) -> Option<String> {
     let v = v.trim().trim_matches('`').trim();
     let empty = v.is_empty() || v.starts_with('<') || matches!(v.to_ascii_lowercase().as_str(), "none" | "n/a" | "-" | "null");
@@ -65,10 +73,11 @@ fn filled(v: &str) -> Option<String> {
 pub fn result(text: &str) -> Option<JobResult> {
     let body = inside(text, "hersir-result")?;
     let mut r = JobResult::default();
-    for (k, v) in fields(body, &["status", "branch", "commit", "pr", "summary", "question"]) {
+    let fits = |k: &str, v: &str| k != "status" || matches!(word(v).as_str(), "finished" | "question" | "failed");
+    for (k, v) in fields(body, &["status", "branch", "commit", "pr", "summary", "question"], fits) {
         match k.as_str() {
             "status" => {
-                r.status = match v.to_ascii_lowercase().trim_matches('`') {
+                r.status = match word(&v).as_str() {
                     "finished" => Some(Status::Finished),
                     "question" => Some(Status::Question),
                     "failed" => Some(Status::Failed),
@@ -93,10 +102,11 @@ pub fn check(text: &str) -> Option<Check> {
     let body = inside(text, "hersir-check")?;
     let mut pass = None;
     let mut findings = String::new();
-    for (k, v) in fields(body, &["verdict", "findings"]) {
+    let fits = |k: &str, v: &str| k != "verdict" || matches!(word(v).as_str(), "pass" | "fail");
+    for (k, v) in fields(body, &["verdict", "findings"], fits) {
         match k.as_str() {
             "verdict" => {
-                pass = match v.to_ascii_lowercase().trim_matches('`') {
+                pass = match word(&v).as_str() {
                     "pass" => Some(true),
                     "fail" => Some(false),
                     _ => None,
@@ -154,5 +164,19 @@ mod tests {
         assert_eq!(c.findings, "1. The test `a` fails.\n2. No dark mode on /login.");
         assert_eq!(check("<hersir-check>\nverdict: pass\nfindings: none\n</hersir-check>"), Some(Check { pass: true, findings: String::new() }));
         assert_eq!(check("<hersir-check>\nverdict: maybe\n</hersir-check>"), None);
+    }
+
+    #[test]
+    fn a_line_inside_the_text_doesnt_rewrite_the_block() {
+        let r = result("<hersir-result>\nstatus: finished\nbranch: hersir/x\ncommit: abc1234\npr:\nsummary: Added the importer.\n- **Status**: all tests pass\nStatus: green, nothing left\nCommit: see above\nquestion:\n</hersir-result>").unwrap();
+        assert_eq!(r.status, Some(Status::Finished));
+        assert_eq!(r.commit.as_deref(), Some("abc1234"));
+        assert!(r.summary.contains("all tests pass") && r.summary.contains("Status: green") && r.summary.contains("Commit: see above"), "{}", r.summary);
+        // Also when the text comes first.
+        let r = result("<hersir-result>\nsummary: Status: green.\nstatus: `finished`\ncommit: abc1234\n</hersir-result>").unwrap();
+        assert_eq!(r.status, Some(Status::Finished));
+        let c = check("<hersir-check>\nverdict: pass\nfindings:\nVerdict: fail would be too strong for the missing test.\n</hersir-check>").unwrap();
+        assert!(c.pass && c.findings.contains("too strong"));
+        assert!(result("<hersir-result>\nstatus: done\n</hersir-result>").is_none());
     }
 }

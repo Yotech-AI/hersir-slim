@@ -25,7 +25,25 @@ pub fn check_text(app: &AppRef) -> Option<String> {
     Some(text)
 }
 
-/// One round of the timer's work. Returns whether the Chief was woken.
+/// Whether anything is being worked on right now, and a mark of what waits for someone (jobs that ask, failed or
+/// wait, and the CLIs' open permission questions).
+fn standing(app: &AppRef) -> (bool, String) {
+    let mut working = false;
+    let mut waits: Vec<String> = Vec::new();
+    for p in projects::list(&app.db) {
+        let job = jobs::latest(&app.db, p.id);
+        match state::status(job.as_ref()) {
+            "working" | "checking" => working = true,
+            "asks" | "waiting" => waits.extend(job.map(|j| format!("{}:{}:{}", p.id, j.id, j.status))),
+            _ => {}
+        }
+    }
+    waits.extend(state::questions(app).iter().map(|q| format!("q{}", q["id"])));
+    (working, waits.join(","))
+}
+
+/// One round of the timer's work. Returns whether the Chief was woken. While something is being worked on it is
+/// woken every time; for what only waits (a question, a failure) once, until that changes.
 pub async fn round(app: &AppRef) -> bool {
     let a = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -38,10 +56,21 @@ pub async fn round(app: &AppRef) -> bool {
     }).await;
     match check_text(app) {
         Some(text) if !app.chief.busy.load(std::sync::atomic::Ordering::Relaxed) => {
+            let (working, waits) = standing(app);
+            let mut seen = app.timer_seen.lock().unwrap_or_else(|e| e.into_inner());
+            if !working && *seen == waits {
+                return false;
+            }
+            *seen = waits;
+            drop(seen);
             chief::event(app, &text);
             true
         }
-        _ => false,
+        Some(_) => false,
+        None => {
+            app.timer_seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            false
+        }
     }
 }
 

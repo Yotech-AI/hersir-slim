@@ -140,7 +140,7 @@ pub fn brief(app: &AppRef) -> String {
     }
     let qs = questions(app);
     if !qs.is_empty() {
-        out.push_str("\n\nPermission questions from a CLI, waiting for the user (they see them in the chat; with answer_permission you can pass on their answer):");
+        out.push_str("\n\nPermission questions from a CLI, waiting for the user (they see them in the chat and answer there; when they answer one in words, pass that on with answer_permission):");
         for q in qs {
             out.push_str(&format!("\n- #{} {}: {}", q["id"], q["who"].as_str().unwrap_or(""), q["description"].as_str().unwrap_or("")));
         }

@@ -41,10 +41,9 @@ const TOOLS: &[Tool] = &[
     ] },
     Tool { name: "stop_coordinator", about: "Stops what a project's coordinator (or its tester) is doing right now. Its job stays, stopped, and can be continued.", args: &[("project", "string", true, "The project's name.")] },
     Tool { name: "get_updates", about: "What happened since you last asked: coordinators that finished, asked or failed, permission questions. For MCP clients outside the Hersir Slim chat, which are not woken by the program.", args: &[] },
-    Tool { name: "answer_permission", about: "Passes on the user's answer to a permission question their coding CLI asked (listed in the brief). Only on the user's word.", args: &[
+    Tool { name: "answer_permission", about: "Passes on the user's answer, for this one time, to a permission question their coding CLI asked (listed in the brief). It works only after the user answered that question in the chat; you can't decide it for them. \"Always\" is theirs to click on the question itself.", args: &[
         ("id", "integer", true, "The question's number."),
-        ("allow", "boolean", true, "Allow it or not."),
-        ("always", "boolean", false, "Allow it from now on, where the CLI offers that."),
+        ("allow", "boolean", true, "Allow it this once, or not."),
     ] },
     Tool { name: "set_provider", about: "Sets which model (and effort) a project's coordinator runs on, or with no project, which the Chief runs on. Leave model and effort out for the CLI's own default.", args: &[
         ("project", "string", false, "The project's name; leave out for the Chief."),
@@ -207,7 +206,20 @@ pub fn call(app: &AppRef, name: &str, args: &Value) -> Result<String> {
         }
         "answer_permission" => {
             let id = number(args, "id").ok_or_else(|| anyhow!("`id` is missing."))?;
-            answer_permission(app, id, flag(args, "allow"), flag(args, "always"))?;
+            if flag(args, "always") {
+                bail!("\"Always\" changes the user's own CLI rules, so only they can give it: with the button on the question in the chat. Pass on a one-time answer, or ask them to click.");
+            }
+            // In the chat the answer has to be the user's: something they wrote after the question was asked. A turn
+            // that the program started (a job's report, a timed check) carries no word of theirs.
+            if app.chief.busy.load(std::sync::atomic::Ordering::Relaxed) {
+                let asked: i64 = app.db.one("SELECT at FROM questions WHERE id = ?1 AND status = 'open'", [id], |r| r.get(0))
+                    .ok_or_else(|| anyhow!("That question isn't open any more."))?;
+                let ids = app.chief.current_user.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if !ids.iter().filter_map(|m| chat::get(&app.db, *m)).any(|m| m.at >= asked) {
+                    bail!("The user hasn't said anything since this question was asked, and it is theirs to answer. Tell them what is asked and wait for their word; they can also answer it with the buttons on the question in the chat.");
+                }
+            }
+            answer_permission(app, id, flag(args, "allow"), false)?;
             "Passed on.".to_string()
         }
         "set_provider" => {
