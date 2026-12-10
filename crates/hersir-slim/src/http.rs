@@ -68,7 +68,9 @@ async fn guard(State(app): State<AppRef>, req: Request, next: Next) -> Response 
     }
     let bearer = header(header::AUTHORIZATION).and_then(|v| v.strip_prefix("Bearer "));
     // An <img> can't send a header, so a file may be asked for with the token in its address.
-    let in_query = req.uri().path().starts_with("/api/uploads/").then(|| req.uri().query()).flatten()
+    // (Under `/api` this sees the path without that part.)
+    let path = req.uri().path();
+    let in_query = (path.starts_with("/uploads/") || path.starts_with("/api/uploads/")).then(|| req.uri().query()).flatten()
         .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("t=")));
     if !bearer.or(in_query).is_some_and(|t| same(t, &app.token)) {
         return ApiError(StatusCode::UNAUTHORIZED, "Open Hersir Slim with `hersir-slim open`.".into()).into_response();

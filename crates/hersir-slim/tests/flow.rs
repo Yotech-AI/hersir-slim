@@ -572,8 +572,14 @@ async fn the_local_api_answers_only_its_own_page_with_the_token() {
     assert_eq!((code, r["text"].as_str()), (200, Some("Saved the note user.")));
     assert!(w.http("POST", "/api/tool/get_chief_brief", Some(&t), &[], Some(json!({}))).await.1["text"].as_str().unwrap().contains("- user: Likes small pull requests."));
     assert_eq!(w.http("POST", "/api/tool/get_project", Some(&t), &[], Some(json!({ "project": "nope" }))).await.0, 400);
-    // The page itself needs no token; a file does.
+    // The page itself needs no token; a file does. A picture can't send a header, so there the token may be in the address.
     assert_eq!(w.http("GET", "/api/uploads/u1", None, &[], None).await.0, 401);
+    let file = chat::save_upload(&w.app, "shot.png", b"not really a picture").unwrap();
+    let address = file["url"].as_str().unwrap().to_string();
+    assert_eq!(w.http("GET", &address, Some(&t), &[], None).await.0, 200);
+    assert_eq!(w.http("GET", &format!("{address}?t={t}"), None, &[], None).await.0, 200);
+    assert_eq!(w.http("GET", &format!("{address}?t=wrong"), None, &[], None).await.0, 401);
+    assert_eq!(w.http("GET", &format!("/api/state?t={t}"), None, &[], None).await.0, 401, "only files take the token in the address");
 }
 
 #[tokio::test(flavor = "multi_thread")]
