@@ -111,7 +111,7 @@ ui/                              the chat page (Vite, React, TypeScript), built 
   chat, the event stream; token and origin checks. Tests with the fake.
 - [ ] **13. The chat page.** One chat, `@`, the side strip, work in progress with open and stop, the picker,
   attachments, questions, usage, add project, search. Checked by screenshots against the fake.
-- [ ] **14. Real runs.** Two throwaway repositories with local remotes: a job from chat to tested branch on real
+- [x] **14. Real runs.** Two throwaway repositories with local remotes: a job from chat to tested branch on real
   Claude Code; a question; a failing check; usage numbers. Fix what breaks.
 - [ ] **15. README and review.** How to start, what works, what does not. A fresh reviewer on the whole branch.
 - [ ] **Stretch.** Codex as a provider; a Tauri window.

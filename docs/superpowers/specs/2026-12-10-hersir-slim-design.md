@@ -499,3 +499,33 @@ Small throwaway builds, before the plan is fixed, because each answer changes th
 13. Adding a project through the Chief needs no OK either.
 14. Rust for the program; React, Vite and TypeScript for the page. Linux and macOS first, Windows later.
 15. The licence is Apache-2.0, as Hersir's.
+
+## As built in the first version (2026-12-10)
+
+What the first version does differently from the text above, or settles where the text left a choice. `README.md`
+says what works and what doesn't.
+
+1. **The window is a browser window, not Tauri.** `hersir-slim open` opens the chat page in a window of its own
+   through an installed Chromium-family browser, else as a tab. No tray, no notifications yet.
+2. **Only Claude Code is driven.** Codex, Grok Build and OpenCode show in the picker, greyed, when installed.
+3. **A model switch keeps the session.** Claude Code continues a session on another model, so the fresh start with a
+   hand-over is used only when a session is gone, and after Clear chat. A long chat is left to the CLI's own
+   compaction.
+4. **Work in progress shows above the text box**, one line per working project, not under the Chief's message.
+5. **A job with nothing to deliver ends as "finished"** (`done`): `pull-requests` and `merge` both off, or no remote.
+6. **A new job is refused when the folder holds uncommitted changes**, with the reason; the Chief can start it anyway
+   on your word, and the coordinator then stashes them first. Not in the design; added because the coordinator works
+   in your own checkout.
+7. **`sub-agents: off` and `issues: off` are instructions to the coordinator**, like the pentester's limits. Hersir
+   Slim passes no flag that takes a tool away.
+8. **The tester's check is verified in code**: the same commit checked out and no tracked file changed, before and
+   after. A check that fails this doesn't count and the job waits for you.
+9. **Merged work is recognised by content too**: when the commit is an ancestor of the default branch, or merging it
+   would change nothing (a squash or rebase merge).
+10. **Memory refuses notes that look like a key or password.**
+11. **The Chief's turns are separate CLI runs** of the same session (a few seconds of start-up each), with Hersir
+    Slim's tools awaited before the message is sent. Keeping one process alive between turns is a later speed-up.
+12. **Time and tokens come from the CLI's own report.** A continued session reports running totals per model, so
+    sub-agents' tokens and each turn's cost are taken as the difference with the turn before.
+13. **Not built yet:** edit of the computer's settings from the page (tell the Chief), a per-project picker, the
+    usage report as a file, tray and notifications, anything for the phone.

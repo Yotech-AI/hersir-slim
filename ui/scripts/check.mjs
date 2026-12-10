@@ -48,6 +48,7 @@ async function check(name, scenario, run) {
   } catch (error) {
     results.push([false, name]);
     console.log(`  FAIL  ${name}\n        ${String(error.message ?? error).split('\n')[0]}`);
+    if (process.env.DEBUG) console.log(error.stack);
   }
   await context.close();
 }
@@ -218,7 +219,8 @@ await check('the picker works by keyboard', 'default', async (page) => {
   expect((await page.locator('.picker-pop .model').count()) === 14, 'the older models did not show');
   await downTo('Opus 4.8');
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => document.querySelector('.pill-text')?.textContent === 'Claude · Opus 4.8');
+  // The effort level is kept, because the new model has it too.
+  await page.waitForFunction(() => document.querySelector('.pill-text')?.textContent === 'Claude · Opus 4.8 · low');
   await page.locator('.pill').click();
   await page.waitForSelector('.picker-pop');
   expect((await focused()).startsWith('Opus 4.8'), `reopened, the keyboard is on "${await focused()}"`);
