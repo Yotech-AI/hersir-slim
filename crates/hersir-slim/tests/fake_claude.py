@@ -193,6 +193,8 @@ def turn(prompt):
     elif ROLE in ("tester", "pentester"):
         if step.get("dirty"):
             open("README.md", "a").write("the tester was here\n")
+        if step.get("restore"):
+            git("checkout", "-q", "--", ".")
         if step.get("checkout"):
             git("checkout", "-q", step["checkout"])
         text = text or "Checked it."

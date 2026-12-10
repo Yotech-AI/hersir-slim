@@ -87,7 +87,8 @@ This computer has a file in the same format, `~/.config/hersir-slim/hersir.md`:
 2. The coordinator works and ends with a result: finished (with the commit), a question, or failed.
 3. With `testing` on, a tester (a fresh session, same folder) checks the finished commit; with `pentest` on, a
    pentester after it. A check counts only when the folder ends as it started: the same commit, no tracked file
-   changed. Findings go back to the coordinator. After three failed rounds the job waits for you.
+   changed (a checker that left something changed is asked once to put it back). Findings go back to the
+   coordinator. After three failed rounds the job waits for you.
 4. After the checks the coordinator pushes and opens a pull request, or merges, as `hersir.md` says. Hersir Slim
    itself only ever runs `git fetch`.
 5. The Chief tells you. When the pull request is merged, the next timed check sees it.

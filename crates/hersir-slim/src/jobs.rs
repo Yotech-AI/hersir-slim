@@ -285,43 +285,60 @@ async fn check(app: &AppRef, project: &Project, job: &Job, role: &'static str, c
         "pentester" => prompts::pentester(&project.name, commit, &branch, &base),
         _ => prompts::tester(&project.name, commit, &branch, &base),
     };
-    let spec = RunSpec {
-        key: project_key(project.id),
-        role,
-        project: Some(project.clone()),
-        job_id: Some(job.id),
-        turn: TurnSpec {
-            cwd: project.folder.clone(),
-            session_id: uuid::Uuid::new_v4().to_string(),
-            resume: false,
-            prompt: format!("What was asked (job #{}, \"{}\"):\n\n{}\n\nWhat the coordinator says it did:\n\n{}",
-                job.id, job.title, job.request, job.summary.as_deref().unwrap_or("(no summary)")),
-            system: Some(system),
-            model: project.model.clone(),
-            effort: project.effort.clone(),
-            add_dirs: vec![app.paths.uploads()],
-            env: app.session_env(),
-            ..TurnSpec::default()
-        },
-    };
-    let out = session::run(app, spec, |_| {}).await;
-    if out.stopped {
-        return Checked::Stopped;
+    // The checker gets one chance to put right a check that can't count: files it left changed, a commit it left,
+    // an answer without a verdict. The same session goes on, so it knows what it did.
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut prompt = format!("What was asked (job #{}, \"{}\"):\n\n{}\n\nWhat the coordinator says it did:\n\n{}",
+        job.id, job.title, job.request, job.summary.as_deref().unwrap_or("(no summary)"));
+    for attempt in 0..2 {
+        let spec = RunSpec {
+            key: project_key(project.id),
+            role,
+            project: Some(project.clone()),
+            job_id: Some(job.id),
+            turn: TurnSpec {
+                cwd: project.folder.clone(),
+                session_id: session_id.clone(),
+                resume: attempt > 0,
+                prompt: prompt.clone(),
+                system: Some(system.clone()),
+                model: project.model.clone(),
+                effort: project.effort.clone(),
+                add_dirs: vec![app.paths.uploads()],
+                env: app.session_env(),
+                ..TurnSpec::default()
+            },
+        };
+        let out = session::run(app, spec, |_| {}).await;
+        if out.stopped {
+            return Checked::Stopped;
+        }
+        if !out.ok {
+            return Checked::NotCounted(format!("The {role} couldn't run. {}", out.error.unwrap_or_default()));
+        }
+        let verdict = blocks::check(&out.text);
+        let (why, put_right) = if git::head(&project.folder).as_deref() != Some(commit) {
+            (format!("The {role} left the folder at another commit than the one it had to check, so its check doesn't count."),
+             format!("The folder is no longer at the commit you had to check. Check out `{branch}` again so that HEAD is {commit}, change nothing else, and end with your verdict block again."))
+        } else if !git::tracked_clean(&project.folder) {
+            // `git status` lines without their two status letters
+            let files = git::changes(&project.folder, 5).iter().map(|l| l.get(3..).unwrap_or(l).trim().to_string()).collect::<Vec<_>>().join(", ");
+            (format!("The {role} changed files in the folder ({files}), so its check doesn't count."),
+             format!("Your check left tracked files changed: {files}. It only counts when the folder is as you found it. Put those files back as they were (for example `git checkout -- <file>`), leave everything else alone, and end with your verdict block again."))
+        } else {
+            match verdict {
+                Some(c) if c.pass => return Checked::Pass,
+                Some(c) => return Checked::Fail(if c.findings.is_empty() { blocks::without_blocks(&out.text) } else { c.findings }),
+                None => (format!("The {role} gave no verdict."),
+                         "Your answer has no verdict block. End with the <hersir-check> block as described: the verdict, pass or fail, and your findings.".to_string()),
+            }
+        };
+        if attempt > 0 {
+            return Checked::NotCounted(why);
+        }
+        prompt = put_right;
     }
-    if !out.ok {
-        return Checked::NotCounted(format!("The {role} couldn't run. {}", out.error.unwrap_or_default()));
-    }
-    if git::head(&project.folder).as_deref() != Some(commit) {
-        return Checked::NotCounted(format!("The {role} left the folder at another commit than the one it had to check, so its check doesn't count."));
-    }
-    if !git::tracked_clean(&project.folder) {
-        return Checked::NotCounted(format!("The {role} changed files in the folder ({}), so its check doesn't count.", git::changes(&project.folder, 5).join(", ")));
-    }
-    match blocks::check(&out.text) {
-        Some(c) if c.pass => Checked::Pass,
-        Some(c) => Checked::Fail(if c.findings.is_empty() { blocks::without_blocks(&out.text) } else { c.findings }),
-        None => Checked::NotCounted(format!("The {role} gave no verdict.")),
-    }
+    Checked::NotCounted(format!("The {role} gave no verdict."))
 }
 
 fn add_check(app: &AppRef, job_id: i64, line: &str) {

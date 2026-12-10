@@ -258,6 +258,21 @@ async fn a_check_only_counts_when_the_folder_is_left_alone() {
     assert!(w.calls_of("coordinator")[2]["prompt"].as_str().unwrap().contains("uncommitted changes to tracked files"));
     sh(&q.folder, &["checkout", "--quiet", "--", "README.md"]);
     w.settled().await;
+
+    // A tester that left a file changed is asked once to put it back; when it does, its check counts.
+    let r = w.project("api", false, None);
+    let testers = w.calls_of("tester").len();
+    w.scenario(json!({ "chief": [ {}, {}, {}, {}, { "tools": [ask("api", "new")] } ],
+        "tester": [ {}, {}, {}, { "dirty": true, "verdict": "pass" }, { "restore": true, "verdict": "pass" } ] }));
+    assert_eq!(testers, 3, "the scenario above counts on three earlier checks");
+    chief::say(&w.app, "api: add a route", &[]);
+    w.settled().await;
+    let job = w.job(&r);
+    assert_eq!((job.status.as_str(), job.tested_sha.is_some()), ("done", true));
+    let calls = w.calls_of("tester");
+    let (first, again) = (&calls[3], &calls[4]);
+    assert!(again["prompt"].as_str().unwrap().contains("left tracked files changed: README.md"), "{again}");
+    assert!(again["session"] == first["session"] && again["resume"] == json!(true));
 }
 
 #[tokio::test(flavor = "multi_thread")]
