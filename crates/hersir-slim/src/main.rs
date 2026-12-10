@@ -59,7 +59,15 @@ fn main() {
             tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(hersir_slim::serve(paths, port)))
         }
         Command::Mcp => hersir_slim::mcp::run(&paths),
-        other => run(other, &paths),
+        other => {
+            // A reader that has heard enough (`hersir-slim status | head -1`) ends the command quietly.
+            #[cfg(unix)]
+            // SAFETY: sets how this process answers one signal, before it does anything else.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
+            run(other, &paths)
+        }
     };
     if let Err(e) = result {
         eprintln!("{e}");
