@@ -164,7 +164,7 @@ async fn a_request_goes_from_the_chat_to_a_checked_pull_request() {
     assert!(chief_calls[0]["prompt"].as_str().unwrap().contains("fresh session"), "a new session starts with a hand-over");
     let told = chief_calls[1]["prompt"].as_str().unwrap();
     assert!(told.starts_with("[Hersir Slim] shop-web · job #1") && told.contains("waits for review") && told.contains("pull/7"), "{told}");
-    assert_eq!(chief_calls[1]["resume"], json!(true));
+    assert_eq!(chief_calls[1]["session"], chief_calls[0]["session"], "the Chief's second turn continues its session");
     // The tester is a fresh session in the same folder, told to change nothing.
     let tester = &w.calls_of("tester")[0];
     assert!(tester["prompt"].as_str().unwrap().contains(said));
@@ -395,6 +395,8 @@ async fn the_chief_starts_fresh_when_its_session_is_gone_and_stays_quiet_when_to
     w.scenario(json!({ "chief": [ { "text": "Hello." }, { "lost": true }, { "text": "Here again." }, { "text": "<quiet/>" }, { "text": "site needs you." } ] }));
     chief::say(&w.app, "hi", &[]);
     w.settled().await;
+    // As after a restart: no process is kept, so the session is continued from what the CLI stored, and that is gone.
+    w.app.live.lock().unwrap().clear();
     chief::say(&w.app, "are you there?", &[]);
     w.settled().await;
     let calls = w.calls_of("chief");
@@ -427,6 +429,72 @@ async fn the_chief_starts_fresh_when_its_session_is_gone_and_stays_quiet_when_to
     assert_eq!(last["resume"], json!(false));
     assert!(!last["prompt"].as_str().unwrap().contains("Hello."));
     assert_eq!(w.chat().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chiefs_process_is_kept_between_messages() {
+    let w = World::new().await;
+    w.scenario(json!({ "chief": [ { "text": "One." }, { "text": "Two." }, { "lost": true }, { "text": "Three." }, { "text": "Four." },
+        { "before": "Let me look.", "sleep": 20 }, { "text": "Six." } ] }));
+    let say = |text: &'static str| {
+        chief::say(&w.app, text, &[]);
+        w.settled()
+    };
+    let has = |call: &Value, flag: &str| call["argv"].as_array().unwrap().iter().any(|a| a == flag);
+    say("1").await;
+    say("2").await;
+    let calls = w.calls_of("chief");
+    assert_eq!(calls[0]["pid"], calls[1]["pid"], "the second message goes to the process that answered the first");
+    assert_eq!(w.app.live.lock().unwrap().len(), 1);
+
+    // The kept process turns out to be gone when the next message is sent: the message is sent again the usual way.
+    say("3").await;
+    let calls = w.calls_of("chief");
+    assert_eq!(calls.len(), 4, "the lost try and the one after it");
+    assert!(calls[3]["pid"] != calls[1]["pid"] && has(&calls[3], "--resume") && calls[3]["session"] == calls[0]["session"]);
+    assert_eq!(w.chat().last().unwrap(), &("chief".to_string(), "Three.".to_string()), "the user sees no trouble");
+
+    // Another model is another way of starting: a new process, on the same session.
+    let (code, _) = w.http("POST", "/api/chief/pick", Some(&w.app.token), &[], Some(json!({ "provider": "claude", "model": "haiku", "effort": null }))).await;
+    assert_eq!(code, 200);
+    say("4").await;
+    let calls = w.calls_of("chief");
+    assert!(calls[4]["pid"] != calls[3]["pid"] && has(&calls[4], "--resume") && has(&calls[4], "haiku") && calls[4]["session"] == calls[0]["session"]);
+
+    // A stopped turn's process isn't kept.
+    chief::say(&w.app, "5", &[]);
+    w.until("the answer to start", || w.chat().last().unwrap().1 == "Let me look.").await;
+    w.http("POST", "/api/chief/stop", Some(&w.app.token), &[], None).await;
+    w.settled().await;
+    assert!(w.app.live.lock().unwrap().is_empty());
+    say("6").await;
+    let calls = w.calls_of("chief");
+    // (The stand-in keeps no record of a turn that was stopped, so the sixth message is the sixth record.)
+    assert!(calls.len() == 6 && calls[5]["pid"] != calls[4]["pid"] && has(&calls[5], "--resume"));
+    assert_eq!(w.chat().last().unwrap().1, "Six.");
+
+    // Coordinators and testers are not kept: their turns are long and their folders are the user's.
+    let p = w.project("site", false, None);
+    w.scenario(json!({ "chief": [ {}, {}, {}, {}, {}, {}, {}, { "tools": [ask("site", "new")], "text": "Asked." } ] }));
+    say("@site build it").await;
+    assert_eq!(w.job(&p).status, "done");
+    assert_eq!(w.app.live.lock().unwrap().keys().cloned().collect::<Vec<_>>(), vec!["chief".to_string()]);
+
+    // After a restart nothing is kept. The page opens: the process is made ready, and nothing is said to the model.
+    w.app.live.lock().unwrap().clear();
+    let before = w.calls_of("chief").len();
+    let (code, _) = w.http("POST", "/api/chief/warm", Some(&w.app.token), &[], None).await;
+    assert_eq!(code, 200);
+    w.until("the Chief's process to be ready", || w.app.live.lock().unwrap().contains_key("chief")).await;
+    let ready = w.app.live.lock().unwrap().get("chief").unwrap().pid().unwrap();
+    assert_eq!(w.calls_of("chief").len(), before);
+    say("7").await;
+    let last = w.calls_of("chief").last().unwrap().clone();
+    assert!(last["pid"] == json!(ready) && has(&last, "--resume") && last["prompt"] == "7", "{last}");
+    // Asked again while it is ready: it stays as it is.
+    chief::warm_up(&w.app);
+    say("8").await;
+    assert_eq!(w.calls_of("chief").last().unwrap()["pid"], json!(ready));
 }
 
 #[tokio::test(flavor = "multi_thread")]

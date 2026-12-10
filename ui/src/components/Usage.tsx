@@ -4,6 +4,8 @@ import { ROLE_LABEL, ROLE_ORDER, cost, exactNumber, minutes, tokens } from '../f
 import type { Usage as UsageData, UsageRow } from '../types';
 import { Dialog } from './Dialog';
 
+const PART_OF = 'Part of the role that started them';
+
 const PERIODS = [
   { id: 'today', label: 'Today' },
   { id: '7', label: '7 days' },
@@ -70,7 +72,8 @@ function UsageBody() {
   }
   for (const group of groups) group.rows.sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role));
   const anyUnmeasured = data?.rows.some((r) => !r.measured) ?? false;
-  const anyCostless = data?.rows.some((r) => r.measured && r.cost === null) ?? false;
+  const anyCostless = data?.rows.some((r) => r.measured && r.cost === null && r.role !== 'sub-agents') ?? false;
+  const anySubAgents = data?.rows.some((r) => r.role === 'sub-agents') ?? false;
 
   return (
     <div className="usage">
@@ -103,8 +106,8 @@ function UsageBody() {
                 <th scope="col">Role</th>
                 <th scope="col" className="num">Time</th>
                 <th scope="col" className="num">Tokens in</th>
+                <th scope="col" className="num" title="The part of the tokens in that came from the provider's cache">From cache</th>
                 <th scope="col" className="num">Tokens out</th>
-                <th scope="col" className="num">Cached</th>
                 <th scope="col" className="num">Cost</th>
               </tr>
             </thead>
@@ -116,13 +119,13 @@ function UsageBody() {
                       {i === 0 ? row.project : <span className="sr-only">{row.project}</span>}
                     </th>
                     <td>{ROLE_LABEL[row.role] ?? row.role}</td>
-                    <td className="num">{minutes(row.minutes)}</td>
+                    <td className="num">{row.minutes === null ? <span className="none" title={PART_OF}>–</span> : minutes(row.minutes)}</td>
                     {row.measured ? (
                       <>
                         <td className="num"><Tokens n={row.input} /></td>
-                        <td className="num"><Tokens n={row.output} /></td>
                         <td className="num"><Tokens n={row.cached} /></td>
-                        <td className="num">{row.cost === null ? <span className="none" title="The CLI gave no cost">–</span> : cost(row.cost)}</td>
+                        <td className="num"><Tokens n={row.output} /></td>
+                        <td className="num">{row.cost === null ? <span className="none" title={row.role === 'sub-agents' ? PART_OF : 'The CLI gave no cost'}>–</span> : cost(row.cost)}</td>
                       </>
                     ) : (
                       <td className="num unmeasured" colSpan={4}>
@@ -152,10 +155,10 @@ function UsageBody() {
                 <tr>
                   <th scope="row">Total</th>
                   <td>{data.totals.runs === 1 ? '1 run' : `${exactNumber(data.totals.runs)} runs`}</td>
-                  <td className="num">{minutes(data.totals.minutes)}</td>
+                  <td className="num">{minutes(data.totals.minutes ?? 0)}</td>
                   <td className="num"><Tokens n={data.totals.input} /></td>
-                  <td className="num"><Tokens n={data.totals.output} /></td>
                   <td className="num"><Tokens n={data.totals.cached} /></td>
+                  <td className="num"><Tokens n={data.totals.output} /></td>
                   <td className="num">{data.totals.cost === null ? '–' : cost(data.totals.cost)}</td>
                 </tr>
               </tfoot>
@@ -167,7 +170,8 @@ function UsageBody() {
       <p className="usage-foot">
         Time is how long the sessions ran.
         {anyUnmeasured && ' “Not measured” means the CLI reported no numbers for those runs.'}
-        {anyCostless && ' A dash means the CLI gave no cost; the total leaves those out.'}
+        {anySubAgents && ' Sub-agents’ time and cost are part of the role that started them.'}
+        {anyCostless && ' A dash under Cost means the CLI gave no cost; the total leaves those out.'}
       </p>
     </div>
   );

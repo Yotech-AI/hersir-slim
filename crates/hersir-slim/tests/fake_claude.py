@@ -26,6 +26,10 @@ ROLE = next((r for r in ("Chief", "coordinator", "tester", "pentester") if f"You
 SESSION = arg("--resume") or arg("--session-id") or str(uuid.uuid4())
 
 
+class TurnOver(Exception):
+    """The turn ended with its result. Like Claude Code, the process stays for the next message until its input closes."""
+
+
 def emit(o):
     sys.stdout.write(json.dumps(o) + "\n")
     sys.stdout.flush()
@@ -94,7 +98,7 @@ def finish(text, is_error=False, sub_agents=0):
         models["fake-haiku"] = {"inputTokens": 40 * t["haiku"], "outputTokens": 5 * t["haiku"], "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
     emit({"type": "result", "subtype": "error_during_execution" if is_error else "success", "is_error": is_error, "result": text,
           "session_id": SESSION, "usage": usage, "modelUsage": models, "total_cost_usd": t["cost"], "subagent_stats": {"spawned": sub_agents}})
-    sys.exit(0)
+    raise TurnOver()
 
 
 def wait(seconds):
@@ -120,7 +124,7 @@ def say(text):
 
 def turn(prompt):
     step, n = next_step()
-    entry = {"role": ROLE, "n": n, "argv": argv, "prompt": prompt, "session": SESSION, "resume": "--resume" in argv, "cwd": os.getcwd(),
+    entry = {"role": ROLE, "n": n, "pid": os.getpid(), "argv": argv, "prompt": prompt, "session": SESSION, "resume": "--resume" in argv, "cwd": os.getcwd(),
              "env": {k: os.environ.get(k) for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR", "HERSIR_SLIM_HOME")}, "tools": []}
     if step.get("lost"):
         log(entry)
@@ -215,4 +219,7 @@ while True:
         emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {"mcpServers": [
             {"name": "trello", "status": "pending"}, {"name": "hersir-slim", "status": status, "error": "ENOENT" if status == "failed" else None}]}}})
     elif msg.get("type") == "user":
-        turn("".join(b.get("text", "") for b in msg["message"]["content"]))
+        try:
+            turn("".join(b.get("text", "") for b in msg["message"]["content"]))
+        except TurnOver:
+            pass

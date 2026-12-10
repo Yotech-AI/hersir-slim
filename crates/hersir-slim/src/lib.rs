@@ -66,7 +66,12 @@ pub async fn serve(paths: paths::Paths, port: u16) -> anyhow::Result<()> {
         watch.quit.store(true, Ordering::Relaxed);
     });
     let port_file = app.paths.port_file();
-    let result = http::serve(app, listener).await;
+    let result = http::serve(app.clone(), listener).await;
+    // Let the kept CLI processes end by themselves before the program goes.
+    let kept: Vec<_> = app.live.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, live)| live).collect();
+    for live in kept {
+        live.close(false).await;
+    }
     let _ = std::fs::remove_file(port_file);
     result
 }

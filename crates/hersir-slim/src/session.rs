@@ -136,14 +136,18 @@ pub async fn run(app: &AppRef, spec: RunSpec, mut on_event: impl FnMut(&TurnEven
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
     let bin = app.claude_bin.clone();
-    let turn = provider::claude::run_turn(bin.as_deref(), spec.turn.clone(), ev_tx, ctl_rx);
+    let kept = app.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&spec.key);
+    let turn = provider::claude::run_turn(bin.as_deref(), spec.turn.clone(), ev_tx, ctl_rx, kept);
     let consume = async {
         while let Some(ev) = ev_rx.recv().await {
             note(app, &spec, &who, &ev);
             on_event(&ev);
         }
     };
-    let (outcome, ()) = tokio::join!(turn, consume);
+    let ((outcome, live), ()) = tokio::join!(turn, consume);
+    if let Some(live) = live {
+        app.live.lock().unwrap_or_else(|e| e.into_inner()).insert(spec.key.clone(), live);
+    }
 
     drop(running);
     let mut outcome = outcome;

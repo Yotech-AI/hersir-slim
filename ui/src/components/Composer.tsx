@@ -4,7 +4,7 @@ import { api, errorText } from '../api';
 import { focusBox, mention, page, toLatest } from '../bus';
 import { STATUS_LABEL, plural } from '../format';
 import { typedMention } from '../mentions';
-import { sendMessage, stopChief, useStore } from '../store';
+import { sendMessage, stopChief, useStore, warmChief } from '../store';
 import type { Attachment, Project } from '../types';
 import { Spinner, StatusDot } from './bits';
 import { Picker } from './Picker';
@@ -326,6 +326,7 @@ export function Composer() {
             setText(event.target.value);
             setCaret(event.target.selectionStart);
             setChoice(0);
+            warmChief();
           }}
           onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
           onFocus={() => setFocused(true)}

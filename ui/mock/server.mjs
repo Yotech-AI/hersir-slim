@@ -676,6 +676,10 @@ export function startMock(options = {}) {
       return send(res, 200, { ok: true });
     }
 
+    if (p === '/api/chief/warm' && method === 'POST') {
+      return send(res, 200, { ok: true });
+    }
+
     if (p === '/api/chief/stop' && method === 'POST') {
       queue.length = 0;
       endTurn();
@@ -753,12 +757,12 @@ export function startMock(options = {}) {
       const known = new Set(['General', ...db.projects.map((x) => x.name)]);
       const rows = USAGE.filter((r) => known.has(r[0])).map(([project, role, runs, minutes, input, output, cached, cost, measured]) => ({
         project, role,
-        runs: Math.round(runs * factor), minutes: Math.round(minutes * factor),
-        input: Math.round(input * factor), output: Math.round(output * factor), cached: Math.round(cached * factor),
+        runs: Math.round(runs * factor), minutes: role === 'sub-agents' ? null : Math.round(minutes * factor),
+        input: Math.round((input + cached) * factor), output: Math.round(output * factor), cached: Math.round(cached * factor),
         cost: cost == null ? null : Math.round(cost * factor * 100) / 100, measured,
       }));
       const totals = rows.reduce((t, r) => ({
-        runs: t.runs + r.runs, minutes: t.minutes + r.minutes, input: t.input + r.input, output: t.output + r.output,
+        runs: t.runs + (r.role === 'sub-agents' ? 0 : r.runs), minutes: t.minutes + (r.minutes ?? 0), input: t.input + r.input, output: t.output + r.output,
         cached: t.cached + r.cached, cost: Math.round((t.cost + (r.cost ?? 0)) * 100) / 100,
       }), { runs: 0, minutes: 0, input: 0, output: 0, cached: 0, cost: 0 });
       return send(res, 200, { rows, totals });

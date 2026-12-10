@@ -21,6 +21,8 @@ pub enum Input {
     User(i64),
     /// Something the program has to tell: a coordinator finished or asks, a timed check.
     Event(String),
+    /// Nothing to say: have the Chief's CLI process ready for the next message.
+    Warm,
 }
 
 pub struct Chief {
@@ -65,6 +67,51 @@ pub fn event(app: &AppRef, text: &str) {
     app.state_changed();
 }
 
+/// Has the Chief's CLI process started ahead of the next message (the page was opened, or the user starts typing),
+/// so that message is answered as fast as the ones after it. Costs no tokens: nothing is sent to the model.
+pub fn warm_up(app: &AppRef) {
+    let _ = app.chief.tx.send(Input::Warm);
+}
+
+/// What every turn of the Chief is started with. A kept process is used again only while this stays the same.
+fn base_spec(app: &AppRef) -> TurnSpec {
+    let (_provider, model, effort) = app.chief_pick();
+    TurnSpec {
+        cwd: app.paths.chief_dir(),
+        system: Some(prompts::chief()),
+        model,
+        effort,
+        mcp_config: Some(mcp_config(app)),
+        wait_for_mcp: Some("hersir-slim".into()),
+        allowed_tools: vec!["mcp__hersir-slim".into()],
+        add_dirs: vec![app.paths.uploads()],
+        env: app.session_env(),
+        keep: true,
+        ..TurnSpec::default()
+    }
+}
+
+async fn warm(app: &AppRef) {
+    // A new session starts with its first message; there is nothing to have ready before it.
+    let Some(session) = app.db.kv_get("chief.session").filter(|s| !s.is_empty()) else { return };
+    let spec = TurnSpec { session_id: session, resume: true, ..base_spec(app) };
+    let bin = app.claude_bin.clone();
+    let stale = {
+        let mut live = app.live.lock().unwrap_or_else(|e| e.into_inner());
+        match live.get_mut("chief").map(|l| l.fits(bin.as_deref(), &spec)) {
+            Some(true) => return,
+            Some(false) => live.remove("chief"),
+            None => None,
+        }
+    };
+    if let Some(stale) = stale {
+        stale.close(false).await;
+    }
+    if let Some(ready) = crate::provider::claude::warm(bin.as_deref(), &spec).await {
+        app.live.lock().unwrap_or_else(|e| e.into_inner()).insert("chief".into(), ready);
+    }
+}
+
 /// Starts the Chief's loop. Once per program.
 pub fn start(app: &AppRef) {
     let Some(mut rx) = app.chief.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
@@ -78,6 +125,11 @@ pub fn start(app: &AppRef) {
             let mut inputs = vec![first];
             while let Ok(more) = rx.try_recv() {
                 inputs.push(more);
+            }
+            inputs.retain(|i| !matches!(i, Input::Warm));
+            if inputs.is_empty() {
+                warm(&app).await;
+                continue;
             }
             app.chief.waiting.fetch_sub(inputs.len(), Ordering::Relaxed);
             app.chief.busy.store(true, Ordering::Relaxed);
@@ -260,12 +312,12 @@ async fn turn(app: &AppRef, inputs: Vec<Input>) {
     let parts: Vec<String> = inputs.iter().map(|i| match i {
         Input::User(id) => user_part(app, *id),
         Input::Event(t) => format!("{FROM_PROGRAM} {t}"),
+        Input::Warm => String::new(),
     }).filter(|p| !p.trim().is_empty()).collect();
     if parts.is_empty() {
         return;
     }
     let prompt = parts.join("\n\n");
-    let (_provider, model, effort) = app.chief_pick();
 
     for attempt in 0..2 {
         let session = app.db.kv_get("chief.session").filter(|s| !s.is_empty());
@@ -276,19 +328,10 @@ async fn turn(app: &AppRef, inputs: Vec<Input>) {
             project: None,
             job_id: None,
             turn: TurnSpec {
-                cwd: app.paths.chief_dir(),
                 session_id: session.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 resume: !fresh,
                 prompt: if fresh { format!("{}\n\n{prompt}", handover(app)) } else { prompt.clone() },
-                system: Some(prompts::chief()),
-                model: model.clone(),
-                effort: effort.clone(),
-                mcp_config: Some(mcp_config(app)),
-                wait_for_mcp: Some("hersir-slim".into()),
-                allowed_tools: vec!["mcp__hersir-slim".into()],
-                add_dirs: vec![app.paths.uploads()],
-                env: app.session_env(),
-                ..TurnSpec::default()
+                ..base_spec(app)
             },
         };
         let mut stream = Stream { app: app.clone(), live, id: None, done: String::new(), current: String::new(), saved: Instant::now() };

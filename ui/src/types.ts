@@ -109,7 +109,9 @@ export interface UsageRow {
   project: string;
   role: string;
   runs: number;
-  minutes: number;
+  /** null for sub-agents: their time is inside the role that started them. */
+  minutes: number | null;
+  /** Every token the model read; `cached` is the part of it that came from the cache. */
   input: number;
   output: number;
   cached: number;

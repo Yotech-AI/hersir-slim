@@ -83,6 +83,7 @@ event stream.
 | Call | Body | Does |
 |---|---|---|
 | `POST /api/chief/stop` | | Stops the Chief's current turn |
+| `POST /api/chief/warm` | | Has the Chief's CLI process ready for the next message (the page calls it when typing starts; opening the event stream does the same). Sends nothing to the model |
 | `POST /api/chief/pick` | `{ "provider", "model", "effort" }` | What the Chief runs on; `null` for the CLI's default |
 | `POST /api/projects` | `{ "folder", "repo"?, "create"? }` | Adds a project; `create` starts one from zero |
 | `POST /api/projects/<id>/stop` | | Stops that coordinator's current turn |

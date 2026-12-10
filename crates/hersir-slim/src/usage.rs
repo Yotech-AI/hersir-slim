@@ -66,7 +66,8 @@ pub fn report(db: &Db, from: i64, to: i64) -> Value {
     }
     let round = |c: Option<f64>| c.map(|c| (c * 100.0).round() / 100.0);
     json!({
-        "rows": rows.iter().map(|r| json!({ "project": r.project, "role": r.role, "runs": r.runs, "minutes": r.minutes, "input": r.input,
+        "rows": rows.iter().map(|r| json!({ "project": r.project, "role": r.role, "runs": r.runs,
+            "minutes": if r.role == "sub-agents" { Value::Null } else { json!(r.minutes) }, "input": r.input,
             "output": r.output, "cached": r.cached, "cost": round(r.cost), "measured": r.measured })).collect::<Vec<_>>(),
         "totals": { "runs": t.runs, "minutes": t.minutes, "input": t.input, "output": t.output, "cached": t.cached,
                     "cost": if any_cost { round(t.cost) } else { None } },
@@ -91,6 +92,13 @@ pub fn text(db: &Db, days: i64) -> String {
     }
     let mut out = format!("Usage over {}:\n", if days <= 0 { "all time".to_string() } else { format!("the last {days} days") });
     for r in rows {
+        if r.role == "sub-agents" {
+            out.push_str(&format!(
+                "- {} · sub-agents: {} started, {} tokens in ({} of them from the cache), {} out (their time and cost are part of the line above)\n",
+                r.project, r.runs, count(r.input), count(r.cached), count(r.output)
+            ));
+            continue;
+        }
         out.push_str(&format!(
             "- {} · {}: {} runs, {} min, {} tokens in ({} of them from the cache), {} out{}{}\n",
             r.project, r.role, r.runs, r.minutes, count(r.input), count(r.cached), count(r.output),

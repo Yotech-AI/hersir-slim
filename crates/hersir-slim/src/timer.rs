@@ -45,12 +45,23 @@ pub async fn round(app: &AppRef) -> bool {
     }
 }
 
+/// How long a kept CLI process may sit unused before it is ended; the next turn then starts one again.
+const KEEP_IDLE: Duration = Duration::from_secs(30 * 60);
+
 pub fn start(app: &AppRef) {
     let app = app.clone();
     tokio::spawn(async move {
         let mut last = now_ms();
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            let idle: Vec<_> = {
+                let mut live = app.live.lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<String> = live.iter().filter(|(_, l)| l.idle() > KEEP_IDLE).map(|(k, _)| k.clone()).collect();
+                keys.iter().filter_map(|k| live.remove(k)).collect()
+            };
+            for l in idle {
+                l.close(false).await;
+            }
             let Some(every) = switches::computer(&app.paths).check_every else {
                 last = now_ms();
                 continue;

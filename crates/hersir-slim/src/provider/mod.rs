@@ -26,6 +26,8 @@ pub struct TurnSpec {
     pub disallowed_tools: Vec<String>,
     pub add_dirs: Vec<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// Keep the CLI's process after the turn, for the session's next turn (the Chief's, which should answer fast).
+    pub keep: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

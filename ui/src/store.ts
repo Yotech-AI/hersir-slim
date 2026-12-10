@@ -364,6 +364,17 @@ export function dropMessage(key: string) {
   set({ outbox: snap.outbox.filter((o) => o.key !== key) });
 }
 
+let warmedAt = 0;
+
+/** The user starts typing: ask the program to have the Chief's CLI process ready, so the answer starts sooner.
+ *  It costs nothing when the process is already there, and nothing is sent to the model. */
+export function warmChief() {
+  const now = Date.now();
+  if (now - warmedAt < 5 * 60_000) return;
+  warmedAt = now;
+  void api('chief/warm', { method: 'POST' }).catch(() => {});
+}
+
 export async function stopChief() {
   try {
     await api('chief/stop', { method: 'POST' });

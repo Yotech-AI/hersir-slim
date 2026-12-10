@@ -142,10 +142,17 @@ async fn clear_chat(State(app): State<AppRef>) -> Api {
 }
 
 async fn events(State(app): State<AppRef>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    // A page is open: somebody is about to say something.
+    chief::warm_up(&app);
     // A page that fell behind is told to fetch the state again.
     let live = BroadcastStream::new(app.bus.subscribe()).map(|m| m.unwrap_or_else(|_| json!({ "type": "state" })));
     let pings = IntervalStream::new(tokio::time::interval(Duration::from_secs(20))).map(|_| json!({ "type": "ping" }));
     Sse::new(futures::stream::select(live, pings).map(|v| Ok(Event::default().data(v.to_string()))))
+}
+
+async fn chief_warm(State(app): State<AppRef>) -> Api {
+    chief::warm_up(&app);
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn chief_stop(State(app): State<AppRef>) -> Api {
@@ -163,6 +170,7 @@ struct Pick {
 async fn chief_pick(State(app): State<AppRef>, Json(p): Json<Pick>) -> Api {
     let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     tools::set_chief_pick(&app, p.provider.as_deref().unwrap_or("claude"), clean(p.model).as_deref(), clean(p.effort).as_deref())?;
+    chief::warm_up(&app); // on what was picked
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -259,6 +267,7 @@ pub fn router(app: AppRef) -> Router {
         .route("/chat/clear", post(clear_chat))
         .route("/events", get(events))
         .route("/chief/stop", post(chief_stop))
+        .route("/chief/warm", post(chief_warm))
         .route("/chief/pick", post(chief_pick))
         .route("/projects", post(add_project))
         .route("/projects/:id/stop", post(project_stop))

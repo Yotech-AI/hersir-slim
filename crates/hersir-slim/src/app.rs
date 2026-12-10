@@ -52,6 +52,8 @@ pub struct App {
     pub models: Mutex<Vec<ModelOption>>,
     /// Projects' switches, read at most every few seconds.
     pub switch_cache: Mutex<HashMap<i64, (Instant, Switches, Vec<String>)>>,
+    /// CLI processes kept between a session's turns, by the session's key (the Chief's, so it answers fast).
+    pub live: Mutex<HashMap<String, crate::provider::claude::Live>>,
     /// This program's own file, as it was when the program started (a later rebuild must not change it).
     pub exe: PathBuf,
     /// Set when the program is asked to stop.
@@ -93,6 +95,7 @@ impl App {
             driving: Mutex::new(HashSet::new()),
             models: Mutex::new(Vec::new()),
             switch_cache: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
             exe: own_exe(),
             quit: AtomicBool::new(false),
             dirty: AtomicBool::new(false),

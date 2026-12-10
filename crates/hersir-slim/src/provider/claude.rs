@@ -2,11 +2,12 @@
 //! the user's own setup: Hersir Slim passes no permission mode and never narrows the user's MCP servers or settings.
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 
 use super::{Control, ModelOption, Outcome, TurnEvent, TurnSpec, Usage};
@@ -200,56 +201,132 @@ fn user_line(prompt: &str) -> String {
 }
 
 const INIT: &str = "{\"type\":\"control_request\",\"request_id\":\"hersir-init\",\"request\":{\"subtype\":\"initialize\"}}\n";
+const MCP_STATUS: &str = "{\"type\":\"control_request\",\"request_id\":\"hersir-mcp\",\"request\":{\"subtype\":\"mcp_status\"}}\n";
+const INTERRUPT: &str = "{\"type\":\"control_request\",\"request_id\":\"hersir-stop\",\"request\":{\"subtype\":\"interrupt\"}}\n";
 
-/// Runs one turn to its end. Events go to `events` as they happen; `control` stops the turn or answers a question.
-pub async fn run_turn(
-    bin: Option<&Path>,
-    spec: TurnSpec,
-    events_tx: mpsc::UnboundedSender<TurnEvent>,
-    mut control: mpsc::UnboundedReceiver<Control>,
-) -> Outcome {
-    let fail = |error: String| Outcome { error: Some(error), ..Outcome::default() };
-    let bin = match program(bin) {
-        Ok(b) => b,
-        Err(e) => return fail(e),
-    };
-    if !spec.cwd.is_dir() {
-        return fail(format!("The folder {} isn't there.", spec.cwd.display()));
+/// A CLI process that stays between the turns of one session, so the next turn doesn't wait for a start-up
+/// (about a second to the first word instead of four).
+pub struct Live {
+    child: Child,
+    stdin: ChildStdin,
+    lines: mpsc::UnboundedReceiver<String>,
+    stderr: Arc<Mutex<String>>,
+    stderr_done: tokio::task::JoinHandle<()>,
+    /// What it was started with. A turn that would be started differently gets a new process.
+    started_with: Vec<String>,
+    model: Option<String>,
+    used: std::time::Instant,
+}
+
+impl Live {
+    /// How long ago its last turn ended.
+    pub fn idle(&self) -> Duration {
+        self.used.elapsed()
     }
-    let mut child = match command(&bin, &spec.cwd, &args(&spec), &spec.env).spawn() {
-        Ok(c) => c,
-        Err(e) => return fail(format!("Claude Code couldn't be started ({}): {e}", bin.display())),
-    };
-    let mut stdin = child.stdin.take().expect("stdin is piped");
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Whether this process is still there and is what a turn with `spec` would start.
+    pub fn fits(&mut self, bin: Option<&Path>, spec: &TurnSpec) -> bool {
+        program(bin).is_ok_and(|bin| self.started_with == started_with(&bin, spec)) && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn send(&mut self, prompt: &str) -> bool {
+        self.stdin.write_all(user_line(prompt).as_bytes()).await.is_ok() && self.stdin.flush().await.is_ok()
+    }
+
+    /// Ends the process: it stops by itself when its input closes, and is stopped when it doesn't. Gives back what
+    /// it wrote to its error output.
+    pub async fn close(self, at_once: bool) -> String {
+        let Live { mut child, stdin, stderr, mut stderr_done, .. } = self;
+        drop(stdin);
+        if at_once {
+            let _ = child.start_kill();
+        }
+        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut stderr_done).await;
+        let text = stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        text
+    }
+}
+
+/// Everything a process is started with, apart from the message and whether the session is new.
+fn started_with(bin: &Path, spec: &TurnSpec) -> Vec<String> {
+    let mut one = spec.clone();
+    one.resume = true;
+    let mut all = vec![bin.display().to_string(), spec.cwd.display().to_string()];
+    all.extend(args(&one));
+    all.extend(spec.env.iter().map(|(k, v)| format!("{k}={v}")));
+    all
+}
+
+/// Starts the CLI and waits for what a turn needs. The message is not sent yet.
+async fn start(bin: &Path, spec: &TurnSpec) -> Result<Live, String> {
+    let mut child = command(bin, &spec.cwd, &args(spec), &spec.env)
+        .spawn()
+        .map_err(|e| format!("Claude Code couldn't be started ({}): {e}", bin.display()))?;
+    let stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let stderr_text = tokio::spawn(async move {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s).await;
-        s
+    let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
+    // Both outputs are read all the time, so the process never waits on a full pipe.
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let into = stderr.clone();
+    let stderr_done = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr_pipe.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let mut s = into.lock().unwrap_or_else(|e| e.into_inner());
+            s.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if s.len() > 64_000 {
+                let cut = (s.len() - 32_000..s.len()).find(|i| s.is_char_boundary(*i)).unwrap_or(s.len());
+                s.drain(..cut);
+            }
+        }
     });
-    let clock = std::time::Instant::now();
-    let mut lines = BufReader::new(stdout).lines();
-    let mut started = stdin.write_all(INIT.as_bytes()).await.is_ok() && stdin.flush().await.is_ok();
+    let (tx, lines) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut out = BufReader::new(stdout);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match out.read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut p = Live { child, stdin, lines, stderr, stderr_done, started_with: started_with(bin, spec), model: None, used: std::time::Instant::now() };
+
+    let mut started = p.stdin.write_all(INIT.as_bytes()).await.is_ok() && p.stdin.flush().await.is_ok();
     if let (true, Some(server)) = (started, spec.wait_for_mcp.as_deref()) {
         // Claude Code connects MCP servers in the background. A message sent before ours is connected would find the
         // Chief without its tools, so ask until it is there. A server that can't start is said plainly.
-        let ask = "{\"type\":\"control_request\",\"request_id\":\"hersir-mcp\",\"request\":{\"subtype\":\"mcp_status\"}}\n";
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut asked = tokio::time::Instant::now() - Duration::from_secs(1);
         loop {
             if asked.elapsed() >= Duration::from_millis(250) {
                 asked = tokio::time::Instant::now();
-                if stdin.write_all(ask.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                if p.stdin.write_all(MCP_STATUS.as_bytes()).await.is_err() || p.stdin.flush().await.is_err() {
                     started = false;
                     break;
                 }
             }
-            let line = match tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await {
+            let line = match tokio::time::timeout(Duration::from_millis(250), p.lines.recv()).await {
                 Err(_) if tokio::time::Instant::now() > deadline => break,
                 Err(_) => continue,
-                Ok(Ok(Some(line))) => line,
-                Ok(_) => {
+                Ok(Some(line)) => line,
+                Ok(None) => {
                     started = false;
                     break;
                 }
@@ -266,36 +343,67 @@ pub async fn run_turn(
             match ours.and_then(|s| s.get("status")).and_then(Value::as_str) {
                 Some("connected") => break,
                 Some("failed") => {
-                    let _ = child.start_kill();
-                    let why = ours.and_then(|s| s.get("error")).and_then(Value::as_str).unwrap_or("it gave no reason");
-                    return fail(format!("Claude Code couldn't start Hersir Slim's own tools ({why}). Restart Hersir Slim with `hersir-slim stop` and `hersir-slim open`."));
+                    let why = ours.and_then(|s| s.get("error")).and_then(Value::as_str).unwrap_or("it gave no reason").to_string();
+                    p.close(true).await;
+                    return Err(format!("Claude Code couldn't start Hersir Slim's own tools ({why}). Restart Hersir Slim with `hersir-slim stop` and `hersir-slim open`."));
                 }
                 _ if tokio::time::Instant::now() > deadline => break,
                 _ => {}
             }
         }
     }
-    if !started || stdin.write_all(user_line(&spec.prompt).as_bytes()).await.is_err() {
-        let _ = child.start_kill();
-        let err = tokio::time::timeout(Duration::from_secs(2), stderr_text).await.ok().and_then(Result::ok).unwrap_or_default();
-        return fail(plain_error(&err, "Claude Code stopped before it read the message."));
+    if !started {
+        let err = p.close(true).await;
+        return Err(plain_error(&err, "Claude Code stopped before it read the message."));
     }
-    let _ = stdin.flush().await;
-    let sent_after = clock.elapsed();
-    let mut first_text_after = None;
+    Ok(p)
+}
 
-    let mut session_id = None;
-    let mut model = None;
+/// Starts the process a session's next turn will use, ahead of the message, so that turn doesn't wait for it.
+/// Nothing is sent to the model.
+pub async fn warm(bin: Option<&Path>, spec: &TurnSpec) -> Option<Live> {
+    let bin = program(bin).ok()?;
+    if !spec.cwd.is_dir() {
+        return None;
+    }
+    start(&bin, spec).await.ok()
+}
+
+async fn start_and_send(bin: &Path, spec: &TurnSpec) -> Result<Live, String> {
+    let mut p = start(bin, spec).await?;
+    if !p.send(&spec.prompt).await {
+        let err = p.close(true).await;
+        return Err(plain_error(&err, "Claude Code stopped before it read the message."));
+    }
+    Ok(p)
+}
+
+/// What came of listening to one turn.
+#[derive(Default)]
+struct Heard {
+    result: Option<Value>,
+    stopped: bool,
+    session_id: Option<String>,
+    first_sign: Option<Duration>,
+    events: usize,
+}
+
+/// Passes on what the CLI says until the turn's result, and passes the user's stop and answers to the CLI.
+async fn listen(
+    p: &mut Live,
+    events_tx: &mpsc::UnboundedSender<TurnEvent>,
+    control: &mut mpsc::UnboundedReceiver<Control>,
+    control_open: &mut bool,
+    clock: std::time::Instant,
+) -> Heard {
+    let mut h = Heard::default();
     let mut pending: std::collections::HashMap<String, Value> = Default::default();
-    let mut result: Option<Value> = None;
-    let mut stopped = false;
-    let mut control_open = true;
     let stop_deadline = tokio::time::sleep(Duration::from_secs(3600 * 24));
     tokio::pin!(stop_deadline);
     loop {
         tokio::select! {
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else { break };
+            line = p.lines.recv() => {
+                let Some(line) = line else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 if v.pointer("/request/subtype").and_then(Value::as_str) == Some("can_use_tool") {
                     if let Some(id) = v.get("request_id").and_then(Value::as_str) {
@@ -305,22 +413,25 @@ pub async fn run_turn(
                 match events(&v) {
                     Ok(evs) => for e in evs {
                         if let TurnEvent::Started { session_id: s, model: m } = &e {
-                            session_id = Some(s.clone()).filter(|s| !s.is_empty());
-                            model = m.clone();
+                            h.session_id = Some(s.clone()).filter(|s| !s.is_empty());
+                            if m.is_some() {
+                                p.model = m.clone();
+                            }
                         }
-                        if first_text_after.is_none() && matches!(e, TurnEvent::TextDelta(_) | TurnEvent::Text(_) | TurnEvent::Tool { .. }) {
-                            first_text_after = Some(clock.elapsed());
+                        if h.first_sign.is_none() && matches!(e, TurnEvent::TextDelta(_) | TurnEvent::Text(_) | TurnEvent::Tool { .. }) {
+                            h.first_sign = Some(clock.elapsed());
                         }
+                        h.events += 1;
                         let _ = events_tx.send(e);
                     },
-                    Err(r) => { result = Some(r); break; }
+                    Err(r) => { h.result = Some(r); break; }
                 }
             }
-            c = control.recv(), if control_open => match c {
+            c = control.recv(), if *control_open => match c {
                 Some(Control::Stop) => {
-                    stopped = true;
-                    let _ = stdin.write_all(b"{\"type\":\"control_request\",\"request_id\":\"hersir-stop\",\"request\":{\"subtype\":\"interrupt\"}}\n").await;
-                    let _ = stdin.flush().await;
+                    h.stopped = true;
+                    let _ = p.stdin.write_all(INTERRUPT.as_bytes()).await;
+                    let _ = p.stdin.flush().await;
                     stop_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(8));
                 }
                 Some(Control::Answer { request_id, allow, always }) => {
@@ -337,39 +448,96 @@ pub async fn run_turn(
                         json!({ "behavior": "deny", "message": "The user said no to this." })
                     };
                     let line = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request_id, "response": response } }).to_string() + "\n";
-                    let _ = stdin.write_all(line.as_bytes()).await;
-                    let _ = stdin.flush().await;
+                    let _ = p.stdin.write_all(line.as_bytes()).await;
+                    let _ = p.stdin.flush().await;
                 }
-                None => control_open = false,
+                None => *control_open = false,
             },
-            _ = &mut stop_deadline => { let _ = child.start_kill(); break; }
+            _ = &mut stop_deadline => { let _ = p.child.start_kill(); break; }
         }
     }
-    drop(stdin);
-    if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
+    h
+}
+
+/// Runs one turn to its end. Events go to `events_tx` as they happen; `control` stops the turn or answers a question.
+/// `kept` is the process the session's last turn left behind, when there is one; with `spec.keep` the process is
+/// given back after a turn that ended well, for the next turn.
+pub async fn run_turn(
+    bin: Option<&Path>,
+    spec: TurnSpec,
+    events_tx: mpsc::UnboundedSender<TurnEvent>,
+    mut control: mpsc::UnboundedReceiver<Control>,
+    kept: Option<Live>,
+) -> (Outcome, Option<Live>) {
+    let fail = |error: String| (Outcome { error: Some(error), ..Outcome::default() }, None);
+    let bin = match program(bin) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    if !spec.cwd.is_dir() {
+        return fail(format!("The folder {} isn't there.", spec.cwd.display()));
     }
-    let err = tokio::time::timeout(Duration::from_secs(2), stderr_text).await.ok().and_then(Result::ok).unwrap_or_default();
+    let clock = std::time::Instant::now();
+    let mut reused = None;
+    if let Some(mut k) = kept {
+        let usable = k.started_with == started_with(&bin, &spec) && matches!(k.child.try_wait(), Ok(None)) && {
+            while k.lines.try_recv().is_ok() {} // whatever it said since its last turn
+            k.send(&spec.prompt).await
+        };
+        if usable {
+            reused = Some(k);
+        } else {
+            tokio::spawn(async move { k.close(false).await });
+        }
+    }
+    let was_kept = reused.is_some();
+    let mut p = match reused {
+        Some(p) => p,
+        None => match start_and_send(&bin, &spec).await {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        },
+    };
+    let sent_after = clock.elapsed();
+    let mut control_open = true;
+    let mut heard = listen(&mut p, &events_tx, &mut control, &mut control_open, clock).await;
+    if was_kept && heard.result.is_none() && !heard.stopped && heard.events == 0 {
+        // The kept process was gone after all. Nothing of the turn was passed on yet: start again the usual way.
+        tokio::spawn(async move { p.close(true).await });
+        p = match start_and_send(&bin, &spec).await {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
+        heard = listen(&mut p, &events_tx, &mut control, &mut control_open, clock).await;
+    }
+    let Heard { result, stopped, session_id, first_sign, .. } = heard;
+    let model = p.model.clone();
+    let ended_well = !stopped && result.as_ref().is_some_and(|r| !r.get("is_error").and_then(Value::as_bool).unwrap_or(false));
+    let (err, live) = if spec.keep && ended_well && matches!(p.child.try_wait(), Ok(None)) {
+        p.used = std::time::Instant::now();
+        (String::new(), Some(p))
+    } else {
+        (p.close(false).await, None)
+    };
     tracing::info!(
-        "turn in {}: message sent after {:.1}s, first sign of life after {}, ended after {:.1}s",
-        spec.cwd.display(), sent_after.as_secs_f32(),
-        first_text_after.map(|d| format!("{:.1}s", d.as_secs_f32())).unwrap_or_else(|| "never".into()), clock.elapsed().as_secs_f32()
+        "turn in {}{}: message sent after {:.1}s, first sign of life after {}, ended after {:.1}s",
+        spec.cwd.display(), if was_kept { " (process kept from the turn before)" } else { "" }, sent_after.as_secs_f32(),
+        first_sign.map(|d| format!("{:.1}s", d.as_secs_f32())).unwrap_or_else(|| "never".into()), clock.elapsed().as_secs_f32()
     );
 
     let Some(r) = result else {
-        return Outcome {
+        return (Outcome {
             ok: false,
             stopped,
             session_id,
             error: (!stopped).then(|| plain_error(&err, "Claude Code stopped without an answer.")),
             usage: Usage { model, ..Usage::default() },
             ..Outcome::default()
-        };
+        }, None);
     };
     let text = r.get("result").and_then(Value::as_str).unwrap_or("").to_string();
     let is_error = r.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-    Outcome {
+    (Outcome {
         ok: !is_error && !stopped,
         error: is_error.then(|| if text.trim().is_empty() {
             format!("Claude Code ended the turn with an error ({}).", r.get("subtype").and_then(Value::as_str).unwrap_or("unknown"))
@@ -380,7 +548,7 @@ pub async fn run_turn(
         usage: usage(&r, model),
         text,
         stopped,
-    }
+    }, live)
 }
 
 fn plain_error(stderr: &str, fallback: &str) -> String {
