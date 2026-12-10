@@ -94,6 +94,9 @@ pub fn project_brief(app: &AppRef, p: &Project) -> String {
         "{} — {}\nSwitches: testing {}, pentest {}, sub-agents {}, pull-requests {}, merge {}, issues {}.",
         p.name, p.folder.display(), on(s.testing), on(s.pentest), on(s.sub_agents), on(s.pull_requests), on(s.merge), on(s.issues)
     );
+    if crate::git::origin_url(&p.folder).is_none() {
+        out.push_str("\nNo remote: finished work stays on its branch in the folder; nothing is pushed and no pull request is opened.");
+    }
     for w in warnings {
         out.push_str(&format!("\nWarning: {w}"));
     }

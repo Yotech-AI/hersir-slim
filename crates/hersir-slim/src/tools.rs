@@ -134,7 +134,7 @@ pub fn call(app: &AppRef, name: &str, args: &Value) -> Result<String> {
             for j in recent {
                 out.push_str(&format!("\n\n#{} \"{}\": {}", j.id, j.title, j.status));
                 if let Some(b) = &j.branch { out.push_str(&format!(", branch `{b}`")); }
-                if let Some(c) = &j.commit_sha { out.push_str(&format!(", commit {}", &c[..c.len().min(10)])); }
+                if let Some(c) = &j.commit_sha { out.push_str(&format!(", commit {}", jobs::short(c))); }
                 if let Some(u) = &j.pr_url { out.push_str(&format!(", {u}")); }
                 if !j.checks.is_empty() { out.push_str(&format!("\nChecks: {}", j.checks.trim().replace('\n', "; "))); }
                 if let Some(s) = j.summary.as_deref().filter(|s| !s.is_empty()) { out.push_str(&format!("\nSummary: {}", s.chars().take(600).collect::<String>())); }

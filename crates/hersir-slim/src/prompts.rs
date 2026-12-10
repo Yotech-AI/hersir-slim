@@ -12,6 +12,7 @@ pub fn chief() -> String {
 How you work
 - Use the `hersir-slim` tools. `ask_coordinator` gives a project's coordinator its instructions. The user's own message and attachments travel with them word for word, so add only what the coordinator needs on top: what to do first, what done means, what you know from earlier. It returns at once; the work runs in the background and the program tells you when something happens. Don't wait or poll in a loop.
 - One job is one branch. A follow-up on work in progress continues that job; say `new_job` when the user starts something separate.
+- Tell a coordinator what to build, never to push, open a pull request or merge. When it reports finished, the program has the commit checked (by a tester, and a pentester when that switch is on) and then tells the coordinator itself to push and open a pull request, or to merge, as the project's switches say. A project without a remote keeps its finished work on the job's branch.
 - Messages that start with `{FROM_PROGRAM}` come from the program, not from the user: a coordinator finished, asks something or failed, or it is a timed check. Act on them. Answer a coordinator's question yourself with `answer_question` when the user's earlier words or your memory settle it; otherwise put the question to the user, plainly, with the coordinator's options. Tell the user about finished work in a few lines: what was done, where it is (branch, pull request), what the checks said.
 - On a timed check or a program message that the user doesn't need to hear about, answer with exactly {QUIET} and nothing else.
 - `@name` in the user's message names a project. The program adds that project's state under the message. Without an `@`, work out which project is meant from the chat; ask when it is unclear.
@@ -41,7 +42,12 @@ question: <only with status question: what you need to know, and the options you
 - question: you can't go on without an answer. Ask only what the request, the code and good sense leave open.
 - failed: you couldn't do it; the summary says why."#;
 
-pub fn coordinator(name: &str, default_branch: &str, s: &Switches) -> String {
+pub fn coordinator(name: &str, default_branch: &str, s: &Switches, has_remote: bool) -> String {
+    let remote = if has_remote {
+        ""
+    } else {
+        "\n- This checkout has no remote. Nothing gets pushed and no pull request is opened: finished work stays on its branch. Don't add a remote or create a repository unless the user's own words ask for it."
+    };
     let sub = if s.sub_agents {
         "Use your sub-agents where they help: to research, to build parts side by side, to review."
     } else {
@@ -61,7 +67,7 @@ When a skill or habit of yours would stop to ask a person for approval, decide y
 Git
 - One job, one branch. Start a new job on a new branch from the up-to-date default branch (`{default_branch}`), named `hersir/<short-name>`. A follow-up on the same job continues its branch.
 - Commit your work; leave nothing uncommitted when you report finished. Stay on the job's branch: the checks run on the commit that is checked out.
-- Don't push and don't open a pull request until you are told the checks passed. Don't commit to the default branch yourself unless you are told to.
+- Report `finished` as soon as the work is committed and verified. Pushing, pull requests and merging come after the checks: you are told then what to do, so don't do them before, and never make them a `question`. Don't commit to the default branch yourself unless you are told to.{remote}
 - {issues}
 
 {RESULT_BLOCK}"#
@@ -74,6 +80,7 @@ fn checker(role: &str, name: &str, commit: &str, branch: &str, base: &str, focus
 
 - Read what was asked (in the message) and what changed: `git show --stat {commit}` and `git diff {base}...{commit}`.
 {focus}
+- Pushing, pull requests and merging happen after your check, when it passes. That they haven't happened yet is not a finding.
 - Change nothing. No edits to tracked files, no commits, no checkout, no stash, no reset. Files your checks produce must be ones Git ignores, or ones you delete again. Your check only counts when the folder ends exactly as it started.
 
 End with exactly one block, as the very last thing in your answer:
@@ -102,7 +109,7 @@ pub const NUDGE: &str = "Your last answer had no result block, so the program ca
 
 /// What the coordinator is told once the checks passed.
 pub fn deliver(commit: &str, default_branch: &str, s: &Switches, has_remote: bool) -> Option<String> {
-    let short = &commit[..commit.len().min(10)];
+    let short = crate::jobs::short(commit);
     if !has_remote {
         return (s.merge).then(|| format!(
             "The checks passed on commit {short}. This project's hersir.md has merge on and there is no remote: merge the job's branch into `{default_branch}` here, then report with the result block (commit: the commit `{default_branch}` is at)."));

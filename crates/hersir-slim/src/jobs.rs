@@ -79,8 +79,9 @@ fn set_status(app: &AppRef, id: i64, status: &str) {
     app.state_changed();
 }
 
-fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(10)]
+/// The first ten characters. What a coordinator calls a commit need not be one, nor plain ASCII.
+pub fn short(sha: &str) -> &str {
+    sha.char_indices().nth(10).map_or(sha, |(i, _)| &sha[..i])
 }
 
 fn label(project: &Project, job: &Job) -> String {
@@ -244,7 +245,7 @@ async fn coordinator_turn(app: &AppRef, job: &Job, prompt: &str, switches: &Swit
                 session_id: project.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 resume: !fresh,
                 prompt: if fresh { format!("{}{prompt}", earlier_jobs(app, &project, job.id)) } else { prompt.to_string() },
-                system: Some(prompts::coordinator(&project.name, default_branch, switches)),
+                system: Some(prompts::coordinator(&project.name, default_branch, switches, git::origin_url(&project.folder).is_some())),
                 model: project.model.clone(),
                 effort: project.effort.clone(),
                 add_dirs: vec![app.paths.uploads()],
