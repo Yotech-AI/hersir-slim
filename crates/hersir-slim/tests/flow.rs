@@ -264,7 +264,7 @@ async fn words_for_one_project_dont_reach_another() {
     chief::say(&w.app, "use euros everywhere", &[]);
     w.settled().await;
     for p in [&web, &api] {
-        let last = w.calls_of("coordinator").into_iter().filter(|c| c["cwd"] == json!(p.folder) && c["prompt"].as_str().unwrap().contains("Go on.")).next_back().unwrap();
+        let last = w.calls_of("coordinator").into_iter().rfind(|c| c["cwd"] == json!(p.folder) && c["prompt"].as_str().unwrap().contains("Go on.")).unwrap();
         assert!(last["prompt"].as_str().unwrap().contains("use euros everywhere"), "{last}");
     }
 }
@@ -436,15 +436,110 @@ async fn what_arrives_while_a_coordinator_is_busy_waits_for_its_step_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn two_requests_at_the_same_moment_make_one_job() {
+    let w = World::new().await;
+    let p = w.project("twice", false, Some("- testing: off\n"));
+    w.scenario(json!({ "coordinator": [ { "sleep": 0.5 }, {} ] }));
+    let call = |words: &'static str| {
+        let app = w.app.clone();
+        tokio::task::spawn_blocking(move || tools::call(&app, "ask_coordinator", &json!({ "project": "twice", "instructions": words, "job": "new" })).unwrap())
+    };
+    let (a, b) = tokio::join!(call("The first thing."), call("The second thing."));
+    let said = [a.unwrap(), b.unwrap()];
+    w.settled().await;
+    assert_eq!(jobs::recent(&w.app.db, p.id, 10).len(), 1, "{said:?}");
+    assert_eq!(said.iter().filter(|s| s.contains("started on job #1")).count(), 1, "{said:?}");
+    assert_eq!(said.iter().filter(|s| s.contains("is busy with job #1") && s.contains("one job at a time")).count(), 1, "{said:?}");
+    let prompts: Vec<String> = w.calls_of("coordinator").iter().map(|c| c["prompt"].as_str().unwrap().to_string()).collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts.iter().any(|p| p.contains("The first thing.")) && prompts.iter().any(|p| p.contains("The second thing.")), "{prompts:?}");
+    assert_eq!(w.job(&p).status, "done");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_is_never_left_parked_when_the_job_stops_short() {
+    let w = World::new().await;
+    let p = w.project("short", false, None);
+    // The tester gives no verdict twice, so its check doesn't count and the job would wait for the user.
+    w.scenario(json!({
+        "coordinator": [ {}, {} ],
+        "tester": [ { "sleep": 0.8, "verdict": "none" }, { "verdict": "none" }, {} ],
+    }));
+    tools::call(&w.app, "ask_coordinator", &json!({ "project": "short", "instructions": "Build it.", "job": "new" })).unwrap();
+    w.until("the tester to be at work", || w.job(&p).status == "checking").await;
+    let said = tools::call(&w.app, "ask_coordinator", &json!({ "project": "short", "instructions": "Also add a changelog line." })).unwrap();
+    assert!(said.contains("is busy with job #1"), "{said}");
+    w.settled().await;
+    let coordinator = w.calls_of("coordinator");
+    assert_eq!(coordinator.len(), 2, "the follow-up reached the coordinator although the check didn't count");
+    assert!(coordinator[1]["prompt"].as_str().unwrap().contains("Also add a changelog line."));
+    let job = w.job(&p);
+    assert_eq!((job.status.as_str(), job.pending.as_deref().unwrap_or("")), ("done", ""), "{job:?}");
+
+    // A follow-up that waits for a job the user then stops is not passed on, and the chat says so.
+    let q = w.project("halted", false, Some("- testing: off\n"));
+    w.scenario(json!({ "coordinator": [ {}, {}, { "sleep": 20 } ] }));
+    tools::call(&w.app, "ask_coordinator", &json!({ "project": "halted", "instructions": "Build it.", "job": "new" })).unwrap();
+    w.until("the coordinator to be working", || w.app.progress.lock().unwrap().contains_key(&q.id)).await;
+    tools::call(&w.app, "ask_coordinator", &json!({ "project": "halted", "instructions": "And the footer too." })).unwrap();
+    assert!(jobs::stop(&w.app, &q));
+    w.settled().await;
+    assert_eq!(w.job(&q).status, "stopped");
+    assert!(w.job(&q).pending.is_none());
+    assert!(w.chat().iter().any(|(who, text)| who == "note" && text.contains("was not passed on") && text.contains("And the footer too.")), "{:?}", w.chat());
+    assert_eq!(w.calls_of("coordinator").len(), 2, "nothing ran after the stop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_waits_for_a_place_shows_as_queued_and_can_be_stopped() {
+    let w = World::new().await;
+    // One place to work.
+    w.app.slots.forget_permits(w.app.slots.available_permits() - 1);
+    let (one, two) = (w.project("one", false, Some("- testing: off\n")), w.project("two", false, Some("- testing: off\n")));
+    w.scenario(json!({ "coordinator": [ { "sleep": 20 }, { "sleep": 20 } ] }));
+    tools::call(&w.app, "ask_coordinator", &json!({ "project": "one", "instructions": "Build it.", "job": "new" })).unwrap();
+    w.until("the first to be working", || w.app.progress.lock().unwrap().contains_key(&one.id)).await;
+    tools::call(&w.app, "ask_coordinator", &json!({ "project": "two", "instructions": "Build it.", "job": "new" })).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((w.job(&one).status.as_str(), w.job(&two).status.as_str()), ("working", "queued"));
+    assert!(jobs::stop(&w.app, &two), "a job that waits for a place can be stopped");
+    w.until("the waiting job to stop", || w.job(&two).status == "stopped").await;
+    assert!(projects::get(&w.app.db, two.id).unwrap().session_id.is_none(), "its coordinator never started");
+    assert!(jobs::stop(&w.app, &one));
+    w.settled().await;
+    assert_eq!(w.job(&one).status, "stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_files_that_are_in_no_commit_are_asked_about_once() {
+    let w = World::new().await;
+    let p = w.project("loose", false, Some("- testing: off\n"));
+    std::fs::write(p.folder.join("old-notes.txt"), "here before the job\n").unwrap();
+    w.scenario(json!({ "coordinator": [ { "loose": "forgotten.rs" }, {} ] }));
+    tools::call(&w.app, "ask_coordinator", &json!({ "project": "loose", "instructions": "Build it.", "job": "new", "with_changes": true })).unwrap();
+    w.settled().await;
+    let coordinator = w.calls_of("coordinator");
+    assert_eq!(coordinator.len(), 2);
+    let asked = coordinator[1]["prompt"].as_str().unwrap();
+    assert!(asked.contains("forgotten.rs") && asked.contains("in no commit") && !asked.contains("old-notes.txt"), "{asked}");
+    assert_eq!(w.job(&p).status, "done", "asked once, then the coordinator's word is taken");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stopping_and_the_clis_own_questions() {
     let w = World::new().await;
     let p = w.project("slow", false, Some("- testing: off\n"));
-    w.scenario(json!({ "chief": [ { "tools": [ask("slow", "new")] } ], "coordinator": [ { "sleep": 20 }, { "ask_permission": "rm -rf build" } ] }));
+    w.scenario(json!({ "chief": [ { "tools": [ask("slow", "new")] } ], "coordinator": [ { "sleep": 20, "child": true }, { "ask_permission": "rm -rf build" } ] }));
     chief::say(&w.app, "slow: rebuild", &[]);
-    w.until("the coordinator to be working", || w.app.progress.lock().unwrap().contains_key(&p.id)).await;
+    let started = w.root.join("home/fake/child.pid");
+    w.until("the coordinator to be working", || w.app.progress.lock().unwrap().contains_key(&p.id) && started.exists()).await;
     assert!(jobs::stop(&w.app, &p));
     w.settled().await;
     assert_eq!(w.job(&p).status, "stopped");
+    // What the CLI had started is stopped with it.
+    let child = std::fs::read_to_string(&started).unwrap();
+    let alive = || std::fs::read_to_string(format!("/proc/{child}/stat")).is_ok_and(|s| !s.contains(") Z "));
+    w.until("what the CLI started to end", || !alive()).await;
     assert_eq!(state::status(Some(&w.job(&p))), "idle");
     let note = w.chat().last().unwrap().clone();
     assert!(note.0 == "note" && note.1.starts_with("Stopped slow's job #1") && note.1.contains("is in the folder, on branch `main`"), "{note:?}");

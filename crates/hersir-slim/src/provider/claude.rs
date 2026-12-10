@@ -62,9 +62,20 @@ pub fn args(spec: &TurnSpec) -> Vec<String> {
     a
 }
 
+/// Ends a CLI process and everything it started.
+fn end(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        crate::procs::end_group(pid);
+    }
+    let _ = child.start_kill();
+}
+
 fn command(bin: &Path, cwd: &Path, args: &[String], env: &[(String, String)]) -> Command {
     let mut c = Command::new(bin);
     c.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // A group of its own, so that a stop ends what the CLI started too (a test run, a server, a push).
+    #[cfg(unix)]
+    c.process_group(0);
     for k in SESSION_MARKS {
         c.env_remove(k);
     }
@@ -243,10 +254,10 @@ impl Live {
         let Live { mut child, stdin, stderr, mut stderr_done, .. } = self;
         drop(stdin);
         if at_once {
-            let _ = child.start_kill();
+            end(&mut child);
         }
         if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
-            let _ = child.start_kill();
+            end(&mut child);
             let _ = child.wait().await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut stderr_done).await;
@@ -453,7 +464,7 @@ async fn listen(
                 }
                 None => *control_open = false,
             },
-            _ = &mut stop_deadline => { let _ = p.child.start_kill(); break; }
+            _ = &mut stop_deadline => { end(&mut p.child); break; }
         }
     }
     h
@@ -517,7 +528,8 @@ pub async fn run_turn(
         p.used = std::time::Instant::now();
         (String::new(), Some(p))
     } else {
-        (p.close(false).await, None)
+        // A stopped turn ends with everything the CLI started; one that ended by itself gets a moment to go.
+        (p.close(stopped).await, None)
     };
     tracing::info!(
         "turn in {}{}: message sent after {:.1}s, first sign of life after {}, ended after {:.1}s",
@@ -582,7 +594,7 @@ pub async fn models(bin: Option<&Path>, cwd: &Path) -> Vec<ModelOption> {
     let found = tokio::time::timeout(Duration::from_secs(20), read).await.unwrap_or_default();
     drop(stdin);
     if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
-        let _ = child.start_kill();
+        end(&mut child);
         let _ = child.wait().await;
     }
     found

@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod mcp;
 pub mod memory;
 pub mod paths;
+pub mod procs;
 pub mod projects;
 pub mod prompts;
 pub mod provider;

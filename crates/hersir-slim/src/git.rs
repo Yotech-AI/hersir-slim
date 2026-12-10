@@ -55,24 +55,13 @@ pub fn network(folder: &Path, args: &[&str], limit: Duration) -> Result<String> 
             Ok(Some(status)) => return said(status, &out.join().unwrap_or_default(), &err.join().unwrap_or_default(), args),
             Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                end_group(child.id());
+                crate::procs::end_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 bail!("git {} got no answer from the remote within {} seconds", args.first().copied().unwrap_or(""), limit.as_secs());
             }
         }
     }
-}
-
-/// Ends a process started with a group of its own, and everything it started.
-pub fn end_group(pid: u32) {
-    #[cfg(unix)]
-    if pid > 1 {
-        // SAFETY: a plain signal to a process group this program made itself.
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 fn ok(folder: &Path, args: &[&str]) -> bool {

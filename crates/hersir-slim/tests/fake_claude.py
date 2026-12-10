@@ -139,6 +139,11 @@ def turn(prompt):
     for i in range(step.get("sub_agents", 0)):
         emit({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": f"agent{i}", "name": "Agent", "input": {"description": f"part {i}"}}]}})
         emit({"type": "assistant", "parent_tool_use_id": f"agent{i}", "message": {"content": [{"type": "tool_use", "id": f"sub{i}", "name": "Bash", "input": {"command": "ls"}}]}})
+    if step.get("child"):
+        # Something the CLI started that outlives a polite interrupt: a test run, a server.
+        import subprocess
+        child = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        open(os.path.join(DIR, "child.pid"), "w").write(str(child.pid))
     if step.get("sleep"):
         emit({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "t-sleep", "name": "Bash", "input": {"command": "npm test"}}]}})
         wait(step["sleep"])
@@ -184,6 +189,8 @@ def turn(prompt):
                 git("checkout", "-q", branch)
         if step.get("dirty"):
             open("README.md", "a").write("left behind\n")
+        if step.get("loose"):
+            open(step["loose"], "w").write("new, and in no commit\n")
         text = text or "Worked on it."
         if result != "none":
             commit = step.get("commit") or git("rev-parse", "HEAD", check=False)

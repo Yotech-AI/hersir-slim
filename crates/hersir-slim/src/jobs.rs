@@ -145,24 +145,32 @@ pub fn ask(app: &AppRef, project: &Project, ask: Ask) -> Result<String> {
     if message.is_empty() {
         anyhow::bail!("There is nothing to pass on: give instructions.");
     }
-    let last = latest(&app.db, project.id);
+    // Everything from here to the start of the driving happens under this lock: two requests at the same moment
+    // can't both start a job, and the job loop's end (which takes the lock too) can't miss what is parked here.
     let mut driving = app.driving.lock().unwrap_or_else(|e| e.into_inner());
-    if driving.contains(&project.id) {
-        if let Some(job) = last {
-            let pending = match job.pending.as_deref() {
-                Some(p) if !p.is_empty() => format!("{p}\n\n---\n\n{message}"),
-                _ => message,
-            };
-            app.db.exec("UPDATE jobs SET pending = ?2 WHERE id = ?1", params![job.id, pending]);
-            return Ok(format!(
-                "{}'s coordinator is busy with job #{} (\"{}\"). It gets this as soon as its current step ends, as a follow-up on that job.",
-                project.name, job.id, job.title
-            ));
-        }
+    if let Some(job) = driving.get(&project.id).and_then(|id| get(&app.db, *id)) {
+        let pending = match job.pending.as_deref() {
+            Some(p) if !p.is_empty() => format!("{p}\n\n---\n\n{message}"),
+            _ => message,
+        };
+        app.db.exec("UPDATE jobs SET pending = ?2 WHERE id = ?1", params![job.id, pending]);
+        return Ok(format!(
+            "{}'s coordinator is busy with job #{} (\"{}\"). It gets this as soon as its current step ends, as a follow-up on that job{}.",
+            project.name, job.id, job.title, if ask.new_job { " (not as a job of its own: a project works on one job at a time)" } else { "" }
+        ));
     }
+    let last = latest(&app.db, project.id);
     let (job_id, prompt, said) = match last.filter(|j| !ask.new_job && !is_closed(&j.status)) {
         Some(job) => {
             let answer = job.status == "question";
+            // What was parked for this job and never passed on (the program stopped, the job waited) goes along now.
+            let message = match job.pending.as_deref().filter(|p| !p.trim().is_empty()) {
+                Some(p) => {
+                    app.db.exec("UPDATE jobs SET pending = NULL WHERE id = ?1", [job.id]);
+                    format!("{p}\n\n---\n\n{message}")
+                }
+                None => message,
+            };
             app.db.exec(
                 "UPDATE jobs SET nudged = 0, rounds = 0, question = NULL, request = request || ?2, updated_at = ?3 WHERE id = ?1",
                 params![job.id, format!("\n\n--- {} ---\n\n{message}", if answer { "Answer" } else { "Follow-up" }), now_ms()],
@@ -195,6 +203,9 @@ pub fn ask(app: &AppRef, project: &Project, ask: Ask) -> Result<String> {
                 "INSERT INTO jobs(project_id, title, request, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'queued', ?4, ?4)",
                 params![project.id, title, message, now],
             );
+            if id <= 0 {
+                anyhow::bail!("The job couldn't be saved (the program's log says why). Nothing was started.");
+            }
             (
                 id,
                 format!("New job #{id}: \"{title}\". Start a new branch for it from the up-to-date default branch.\n\n{message}"),
@@ -202,8 +213,9 @@ pub fn ask(app: &AppRef, project: &Project, ask: Ask) -> Result<String> {
             )
         }
     };
-    driving.insert(project.id);
+    driving.insert(project.id, job_id);
     drop(driving);
+    app.stop_asked.lock().unwrap_or_else(|e| e.into_inner()).remove(&project.id);
     set_status(app, job_id, "queued");
     let busy = Driving { app: app.clone(), project: project.id };
     let (app, name) = (app.clone(), project.name.clone());
@@ -226,6 +238,7 @@ struct Driving {
 impl Drop for Driving {
     fn drop(&mut self) {
         self.app.driving.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.project);
+        self.app.stop_asked.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.project);
         self.app.switch_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.project);
         self.app.state_changed();
     }
@@ -247,8 +260,28 @@ fn earlier_jobs(app: &AppRef, project: &Project, current: i64) -> String {
     if jobs.is_empty() { String::new() } else { format!("[Earlier jobs in this project, newest first, for your orientation]\n{}\n\n", jobs.join("\n")) }
 }
 
-async fn coordinator_turn(app: &AppRef, job: &Job, prompt: &str, switches: &Switches, default_branch: &str) -> Outcome {
-    let Ok(_place) = app.slots.clone().acquire_owned().await else { return Outcome::default() };
+/// Waits for a place to work (`working-at-once`). The job shows as queued while it waits and as `then` once it has
+/// the place. `None` when it was told to stop, or the program stops, before a place came free.
+async fn place(app: &AppRef, job: &Job, then: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let mut waited = false;
+    loop {
+        if app.stop_asked.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.project_id) || app.quit.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        if let Ok(place) = app.slots.clone().try_acquire_owned() {
+            set_status(app, job.id, then);
+            return Some(place);
+        }
+        if !waited {
+            set_status(app, job.id, "queued");
+            waited = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+async fn coordinator_turn(app: &AppRef, job: &Job, prompt: &str, switches: &Switches, default_branch: &str, status: &str) -> Outcome {
+    let Some(_place) = place(app, job, status).await else { return Outcome { stopped: true, ..Outcome::default() } };
     let mut outcome = Outcome::default();
     for attempt in 0..2 {
         let Some(project) = projects::get(&app.db, job.project_id) else { break };
@@ -295,7 +328,7 @@ enum Checked {
 /// A fresh session checks the finished commit in the project's folder. It counts only when the folder ends as it
 /// started: the same commit checked out, no tracked file changed.
 async fn check(app: &AppRef, project: &Project, job: &Job, role: &'static str, commit: &str, default_branch: &str) -> Checked {
-    let Ok(_place) = app.slots.clone().acquire_owned().await else { return Checked::NotCounted("The program is stopping.".into()) };
+    let Some(_place) = place(app, job, "checking").await else { return Checked::Stopped };
     let base = if git::rev(&project.folder, &format!("origin/{default_branch}")).is_some() { format!("origin/{default_branch}") } else { default_branch.to_string() };
     let branch = job.branch.clone().or_else(|| git::current_branch(&project.folder)).unwrap_or_else(|| "(no branch)".into());
     let system = match role {
@@ -362,18 +395,60 @@ fn add_check(app: &AppRef, job_id: i64, line: &str) {
     app.db.exec("UPDATE jobs SET checks = checks || ?2 WHERE id = ?1", params![job_id, format!("{line}\n")]);
 }
 
-/// Takes a job from where it is to where it next has to wait: for the user, for a review, or for nothing.
+/// Takes a job from where it is to where it next has to wait: for the user, for a review, or for nothing. Whatever
+/// way the steps end, something that came in for the job meanwhile is not left behind.
 async fn drive(app: &AppRef, job_id: i64, first: String) {
     let mut prompt = first;
+    loop {
+        steps(app, job_id, prompt).await;
+        // Under the lock that `ask` parks things under: after this look, a new request starts the driving itself.
+        let mut driving = app.driving.lock().unwrap_or_else(|e| e.into_inner());
+        let job = get(&app.db, job_id);
+        let parked = job.as_ref().and_then(|j| j.pending.clone()).filter(|p| !p.trim().is_empty());
+        let quitting = app.quit.load(std::sync::atomic::Ordering::Relaxed);
+        match (job, parked) {
+            (Some(job), Some(parked)) if !quitting && job.status == "stopped" => {
+                // The user stopped the job; what waited for it doesn't start it again.
+                app.db.exec("UPDATE jobs SET pending = NULL WHERE id = ?1", [job_id]);
+                driving.remove(&job.project_id);
+                drop(driving);
+                let first: String = parked.chars().take(300).collect();
+                crate::chat::post(app, "note", &format!("A follow-up that waited for job #{job_id} was not passed on, because the job was stopped:\n\n{first}"), &[], false);
+                return;
+            }
+            (Some(_), Some(_)) if !quitting => {
+                drop(driving);
+                match take_pending(app, job_id) {
+                    Some(p) => prompt = p,
+                    None => return,
+                }
+            }
+            (job, _) => {
+                if let Some(job) = job {
+                    driving.remove(&job.project_id);
+                }
+                return;
+            }
+        }
+    }
+}
+
+async fn steps(app: &AppRef, job_id: i64, first: String) {
+    let mut prompt = first;
     let mut delivering = false;
+    // Files Git doesn't know that were here before this job's work: they are not the job's to commit.
+    let mut untracked_before: Option<std::collections::HashSet<String>> = None;
+    let mut asked_about_new_files = false;
     loop {
         let (Some(job), Some(project)) = (get(&app.db, job_id), get(&app.db, job_id).and_then(|j| projects::get(&app.db, j.project_id))) else { return };
         let (switches, _) = app.switches(&project, 0);
         let default_branch = projects::default_branch(&app.db, &project);
         let who = label(&project, &job);
-        set_status(app, job_id, if delivering { "delivering" } else { "working" });
+        if untracked_before.is_none() {
+            untracked_before = Some(git::untracked(&project.folder, 5000).into_iter().collect());
+        }
 
-        let out = coordinator_turn(app, &job, &prompt, &switches, &default_branch).await;
+        let out = coordinator_turn(app, &job, &prompt, &switches, &default_branch, if delivering { "delivering" } else { "working" }).await;
         if out.stopped {
             if app.quit.load(std::sync::atomic::Ordering::Relaxed) {
                 return; // the program is stopping: the job keeps its state, and the next start picks it up
@@ -432,6 +507,21 @@ async fn drive(app: &AppRef, job_id: i64, first: String) {
                 "There are uncommitted changes to tracked files ({}). Commit them or undo them, then report again with the commit.", git::changes(&project.folder, 5).join(", "))),
             _ => None,
         };
+        // New files that are in no commit would be there for the checker and missing from what gets pushed. The
+        // coordinator is asked about them once; files that were here before the job are left out of it.
+        let new_files: Vec<String> = if problem.is_none() && !asked_about_new_files {
+            let before = untracked_before.clone().unwrap_or_default();
+            git::untracked(&project.folder, 5000).into_iter().filter(|f| !before.contains(f)).take(8).collect()
+        } else {
+            Vec::new()
+        };
+        if !new_files.is_empty() {
+            asked_about_new_files = true;
+            prompt = format!(
+                "These files are new in the folder but in no commit: {}. If they belong to the work, commit them and report again with the new commit. If they don't (a test's output, a build), leave them and report again as you did.",
+                new_files.join(", "));
+            continue;
+        }
         if let Some(p) = problem {
             if job.rounds + 1 >= MAX_ROUNDS {
                 return rest(app, job_id, "waiting_user", &format!("{who}: the coordinator reported finished {MAX_ROUNDS} times without a clean commit to check. The last problem: {p}"));
@@ -449,7 +539,6 @@ async fn drive(app: &AppRef, job_id: i64, first: String) {
             if !on {
                 continue;
             }
-            set_status(app, job_id, "checking");
             match check(app, &project, &job, role, &commit, &default_branch).await {
                 Checked::Pass => add_check(app, job_id, &format!("{role}: pass on {}", short(&commit))),
                 Checked::Fail(findings) => {
@@ -498,7 +587,9 @@ async fn drive(app: &AppRef, job_id: i64, first: String) {
 }
 
 fn checks_said(job: &Job) -> String {
-    let last: Vec<&str> = job.checks.lines().rev().take(2).collect();
+    // Only the checks of the commit that passed: an earlier round's failure isn't what was finished.
+    let on = job.tested_sha.as_deref().map(|c| format!(" on {}", short(c)));
+    let last: Vec<&str> = job.checks.lines().rev().filter(|l| on.as_deref().is_none_or(|on| l.ends_with(on))).take(2).collect();
     if last.is_empty() { " (no checks: testing and pentest are off)".to_string() } else { format!(" and checked ({})", last.into_iter().rev().collect::<Vec<_>>().join("; ")) }
 }
 
@@ -534,7 +625,7 @@ pub fn look_for_merges(app: &AppRef) {
     for job in waiting {
         let Some(project) = projects::get(&app.db, job.project_id) else { continue };
         let Some(tested) = job.tested_sha.clone() else { continue };
-        if app.driving.lock().unwrap_or_else(|e| e.into_inner()).contains(&project.id) || git::fetch(&project.folder).is_err() {
+        if app.driving.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&project.id) || git::fetch(&project.folder).is_err() {
             continue;
         }
         let default_branch = projects::default_branch(&app.db, &project);
@@ -561,5 +652,13 @@ pub fn recover(app: &AppRef) {
 
 /// Stops what a project's coordinator (or its checker) is doing. False when nothing was running.
 pub fn stop(app: &AppRef, project: &Project) -> bool {
-    app.control(&project_key(project.id), crate::provider::Control::Stop)
+    if app.control(&project_key(project.id), crate::provider::Control::Stop) {
+        return true;
+    }
+    // No session runs, but its job may be waiting for a place to work: that wait is given up.
+    let waits = app.driving.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&project.id);
+    if waits {
+        app.stop_asked.lock().unwrap_or_else(|e| e.into_inner()).insert(project.id);
+    }
+    waits
 }

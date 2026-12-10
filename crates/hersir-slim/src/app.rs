@@ -47,7 +47,10 @@ pub struct App {
     /// The `claude` to start; tests point this at a fake.
     pub claude_bin: Option<PathBuf>,
     /// Projects whose job is being driven right now.
-    pub driving: Mutex<HashSet<i64>>,
+    /// The projects whose job is being driven, each with that job's id.
+    pub driving: Mutex<HashMap<i64, i64>>,
+    /// Projects whose job was told to stop while it waited for a place to work.
+    pub stop_asked: Mutex<HashSet<i64>>,
     /// Claude Code's models, as it last listed them.
     pub models: Mutex<Vec<ModelOption>>,
     /// Projects' switches, read at most every few seconds.
@@ -92,7 +95,8 @@ impl App {
             chief: crate::chief::Chief::new(),
             slots: Arc::new(Semaphore::new(computer.working_at_once)),
             claude_bin,
-            driving: Mutex::new(HashSet::new()),
+            driving: Mutex::new(HashMap::new()),
+            stop_asked: Mutex::new(HashSet::new()),
             models: Mutex::new(Vec::new()),
             switch_cache: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
