@@ -42,9 +42,10 @@ Other commands: `hersir-slim status`, `hersir-slim add <folder> [--repo <address
 To pick up every project in a folder at once, tell the Chief "pick up projects from ~/Herd": every checkout there
 that has a `hersir.md` becomes a project.
 
-**The coordinator works in the project's folder itself.** It makes a branch per job (`hersir/<name>`), commits there
-and leaves the folder on that branch. Don't work in the same folder while it does. A new job is refused when the
-folder holds uncommitted changes, until you say what to do with them.
+**The coordinator works in the project's folder itself.** It makes a branch per job (`hersir/<name>`) from the
+up-to-date default branch, whatever branch the folder was on, commits there and leaves the folder on that branch.
+Don't work in the same folder while it does. A new job is refused when the folder holds uncommitted changes, until
+you say what to do with them.
 
 ## hersir.md
 
@@ -115,6 +116,9 @@ It starts the program when it isn't running. An outside client isn't woken when 
   (`--append-system-prompt`), the folder with your attachments (`--add-dir`), and the model and effort you picked.
 - When your CLI asks permission for something, the question appears in the chat with Allow, Always allow and Deny.
   The answer goes back to your CLI; Hersir Slim keeps no rules.
+- Your hooks, skills and plugins run in these sessions as they do in your terminal. Nobody sits in a coordinator's
+  session, so it is told to decide for itself where a skill would wait for a person's approval, and to say what it
+  decided.
 - The Chief has a memory of Markdown notes (`~/.local/share/hersir-slim/memory/`). Coordinators use your CLI's own
   memory. A note that looks like a key or password is refused.
 

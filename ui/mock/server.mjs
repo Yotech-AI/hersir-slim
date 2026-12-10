@@ -425,7 +425,8 @@ export function startMock(options = {}) {
   function startTurn(userMessage) {
     const project = named(userMessage.text) ?? db.projects.find((p) => p.status === 'idle') ?? null;
     const title = userMessage.text.replace(/@\S+\s*/g, '').trim().replace(/[.!?]+$/, '').slice(0, 48) || 'A new job';
-    const branch = 'hersir/' + (title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'job');
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    const branch = 'hersir/' + ((slug.length > 28 ? slug.slice(0, 29).replace(/-[^-]*$/, '') : slug) || 'job');
     const text = project
       ? ANSWER.replaceAll('{project}', project.name).replaceAll('{title}', title[0].toUpperCase() + title.slice(1)).replaceAll('{branch}', branch)
       : 'There is no project yet. Add one with **Add project** in the side strip, or tell me a folder: `add ~/Herd/shop-web`.';
@@ -765,6 +766,12 @@ export function startMock(options = {}) {
 
     if (p.startsWith('/api/tool/') && method === 'POST') return fail(res, 501, 'The mock has no Chief tools.');
 
+    // As the real program: it answers, then it is gone.
+    if (p === '/api/quit' && method === 'POST') {
+      res.once('finish', () => void close());
+      return send(res, 200, {});
+    }
+
     return fail(res, 404, 'There is no such call.');
   }
 
@@ -778,6 +785,14 @@ export function startMock(options = {}) {
 
   const ping = setInterval(() => emit({ type: 'ping' }), 20_000);
   ping.unref();
+
+  function close() {
+    clearInterval(ping);
+    for (const t of timers) clearTimeout(t);
+    for (const res of streams) res.end();
+    server.closeAllConnections?.();
+    return new Promise((done) => server.close(() => done()));
+  }
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -794,13 +809,7 @@ export function startMock(options = {}) {
         },
         /** Makes something happen as the program would by itself. */
         say,
-        close() {
-          clearInterval(ping);
-          for (const t of timers) clearTimeout(t);
-          for (const res of streams) res.end();
-          server.closeAllConnections?.();
-          return new Promise((done) => server.close(() => done()));
-        },
+        close,
       });
     });
   });

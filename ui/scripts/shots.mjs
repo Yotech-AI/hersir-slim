@@ -155,9 +155,11 @@ const scenes = {
   async table(page) {
     await open(page);
     await answer(page, 'Deny');
-    await page.locator('.scroller').evaluate((el) => {
-      el.scrollTop = el.querySelector('table').closest('.msg').offsetTop - 120;
-    });
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    await page.mouse.move(700, 300);
+    const up = await page.locator('.scroller').evaluate((el) => el.scrollTop - (el.querySelector('table').closest('.msg').offsetTop - 120));
+    await page.mouse.wheel(0, -up);
+    await page.waitForSelector('.jump');
   },
 
   async drafts(page) {

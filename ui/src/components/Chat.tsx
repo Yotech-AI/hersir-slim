@@ -113,7 +113,13 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
     () =>
       page.on((direction) => {
         const el = scroller.current;
-        if (el) el.scrollBy({ top: direction * el.clientHeight * 0.85 });
+        if (!el) return;
+        // Going back is the reader's own choice: let go at once, whatever else changes size in this moment.
+        if (direction < 0 && el.scrollTop > 0) {
+          stick.current = false;
+          setAway(true);
+        }
+        el.scrollBy({ top: direction * el.clientHeight * 0.85 });
       }),
     [],
   );

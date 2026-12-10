@@ -101,15 +101,17 @@ pub fn usage(result: &Value, model: Option<String>) -> Usage {
     let Some(main) = result.get("usage").filter(|u| u.is_object()) else {
         return Usage { model, ..Usage::default() };
     };
-    let (input, output) = (n(main, "input_tokens"), n(main, "output_tokens"));
-    let cached = n(main, "cache_read_input_tokens") + n(main, "cache_creation_input_tokens");
+    // "In" is everything the model read this turn; "cached" is the part of it that came from the cache.
+    let cached = n(main, "cache_read_input_tokens");
+    let input = n(main, "input_tokens") + cached + n(main, "cache_creation_input_tokens");
+    let output = n(main, "output_tokens");
     let (mut all_in, mut all_out, mut all_cached) = (0, 0, 0);
     let mut top: Option<(i64, String)> = None;
     if let Some(models) = result.get("modelUsage").and_then(Value::as_object) {
         for (name, m) in models {
-            all_in += n(m, "inputTokens");
+            all_in += n(m, "inputTokens") + n(m, "cacheReadInputTokens") + n(m, "cacheCreationInputTokens");
             all_out += n(m, "outputTokens");
-            all_cached += n(m, "cacheReadInputTokens") + n(m, "cacheCreationInputTokens");
+            all_cached += n(m, "cacheReadInputTokens");
             if top.as_ref().is_none_or(|(o, _)| n(m, "outputTokens") > *o) {
                 top = Some((n(m, "outputTokens"), name.clone()));
             }
@@ -461,8 +463,8 @@ mod tests {
             "total_cost_usd": 0.5, "subagent_stats": { "spawned": 2 }
         });
         let u = usage(&r, None);
-        assert_eq!((u.input, u.output, u.cached), (100, 20, 1500));
-        assert_eq!((u.sub_input, u.sub_output, u.sub_cached, u.sub_agents), (40, 9, 300, 2));
+        assert_eq!((u.input, u.output, u.cached), (1600, 20, 1000));
+        assert_eq!((u.sub_input, u.sub_output, u.sub_cached, u.sub_agents), (340, 9, 300, 2));
         assert_eq!((u.cost, u.measured, u.model.as_deref()), (Some(0.5), true, Some("claude-opus-5-5")));
         assert!(!usage(&json!({}), None).measured);
     }

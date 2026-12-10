@@ -396,6 +396,46 @@ await check('files are attached with +, by pasting and by dropping, and sent', '
   await idle(page);
 });
 
+await check('the chat stays at its end while the text box grows, and Page Up lets go', 'default', async (page) => {
+  const atEnd = () => page.evaluate(() => {
+    const el = document.querySelector('.scroller');
+    return { toEnd: Math.round(el.scrollHeight - el.scrollTop - el.clientHeight), jump: !!document.querySelector('.jump') };
+  });
+  const settled = async (what) => {
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const now = await atEnd();
+    expect(now.toEnd <= 1 && !now.jump, `after ${what} the chat is ${now.toEnd} px from its end${now.jump ? ', with "Jump to latest" showing' : ''}`);
+  };
+  await page.getByRole('button', { name: 'Deny' }).click();
+  await page.waitForSelector('.question', { state: 'detached' });
+  await settled('the answer');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+  await page.locator('.composer input[type=file]').setInputFiles([
+    { name: 'sketch.png', mimeType: 'image/png', buffer: png },
+    { name: 'quarterly-export-of-all-invoices-2027-final-version.csv', mimeType: 'text/csv', buffer: Buffer.from('a,b') },
+  ]);
+  await settled('attaching');
+  await page.waitForFunction(() => document.querySelectorAll('.draft.done').length === 2);
+  await settled('the uploads');
+  await box(page).fill('@shop-api the totals in this export are wrong.\nCompare them with the sketch and tell me which rows differ.');
+  await settled('two lines of text');
+  await box(page).fill(Array.from({ length: 14 }, (_, i) => `line ${i + 1}`).join('\n'));
+  await settled('fourteen lines of text');
+  await page.locator('.work-line').first().click();
+  await page.waitForSelector('.work-entry');
+  await settled('opening the work in progress');
+  await box(page).fill('');
+  await settled('emptying the text box');
+  // Page Up from the text box goes back in the chat and lets go of its end.
+  await box(page).focus();
+  await page.keyboard.press('PageUp');
+  await page.waitForSelector('.jump');
+  expect((await atEnd()).toEnd > 100, 'Page Up did not go back');
+  await page.keyboard.press('PageDown');
+  await page.keyboard.press('PageDown');
+  await page.waitForSelector('.jump', { state: 'detached' });
+});
+
 await check('code and messages are copied', 'default', async (page) => {
   const code = page.locator('.code').last();
   await code.locator('[data-copy]').click();

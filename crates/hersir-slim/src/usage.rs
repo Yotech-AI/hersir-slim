@@ -92,8 +92,8 @@ pub fn text(db: &Db, days: i64) -> String {
     let mut out = format!("Usage over {}:\n", if days <= 0 { "all time".to_string() } else { format!("the last {days} days") });
     for r in rows {
         out.push_str(&format!(
-            "- {} · {}: {} runs, {} min, {} tokens in, {} out, {} cached{}{}\n",
-            r.project, r.role, r.runs, r.minutes, count(r.input), count(r.output), count(r.cached),
+            "- {} · {}: {} runs, {} min, {} tokens in ({} of them from the cache), {} out{}{}\n",
+            r.project, r.role, r.runs, r.minutes, count(r.input), count(r.cached), count(r.output),
             r.cost.map(|c| format!(", ${c:.2}")).unwrap_or_default(),
             if r.measured { "" } else { " (not fully measured)" }
         ));

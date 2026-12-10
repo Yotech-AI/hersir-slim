@@ -97,8 +97,11 @@ event stream.
 ```jsonc
 { "rows": [ { "project": "shop-web",          // or "General"
               "role": "coordinator",          // chief | coordinator | sub-agents | tester | pentester
-              "runs": 4, "minutes": 31, "input": 1200000, "output": 84000, "cached": 9800000,
+              "runs": 4, "minutes": 31, "input": 11000000, "output": 84000, "cached": 9800000,
               "cost": 4.12,                    // or null when the CLI gave none
               "measured": true } ],
-  "totals": { "runs": 9, "minutes": 52, "input": 2100000, "output": 120000, "cached": 15000000, "cost": 7.9 } }
+  "totals": { "runs": 9, "minutes": 52, "input": 17100000, "output": 120000, "cached": 15000000, "cost": 7.9 } }
 ```
+
+`input` is every token the model read; `cached` is the part of `input` that came from the provider's cache. For
+`sub-agents`, `runs` is how many were started and `minutes` is `null`: their time is inside their coordinator's.
