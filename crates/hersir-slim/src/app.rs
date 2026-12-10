@@ -1,0 +1,169 @@
+//! The running program's shared state.
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::time::Instant;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, Semaphore};
+
+use crate::db::Db;
+use crate::paths::{now_ms, Paths};
+use crate::provider::{Control, ModelOption};
+use crate::switches::Switches;
+
+pub type AppRef = Arc<App>;
+
+/// A turn that is running now: how to stop it and how to answer its CLI's questions.
+pub struct Turn {
+    pub control: mpsc::UnboundedSender<Control>,
+    pub since: i64,
+}
+
+/// What a project's coordinator (or checker) is doing right now.
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub text: String,
+    pub since: i64,
+    /// Sub-agents that were started and have not answered yet.
+    pub sub_agents: Vec<String>,
+    pub last_event: i64,
+}
+
+pub struct App {
+    pub paths: Paths,
+    pub db: Db,
+    pub bus: broadcast::Sender<Value>,
+    pub token: String,
+    pub port: AtomicU16,
+    /// Running turns by key: `chief`, or `project:<id>`.
+    pub turns: Mutex<HashMap<String, Turn>>,
+    pub progress: Mutex<HashMap<i64, Progress>>,
+    pub chief: crate::chief::Chief,
+    /// How many coordinators and checkers may work at once.
+    pub slots: Arc<Semaphore>,
+    /// The `claude` to start; tests point this at a fake.
+    pub claude_bin: Option<PathBuf>,
+    /// Projects whose job is being driven right now.
+    pub driving: Mutex<HashSet<i64>>,
+    /// Claude Code's models, as it last listed them.
+    pub models: Mutex<Vec<ModelOption>>,
+    /// Projects' switches, read at most every few seconds.
+    pub switch_cache: Mutex<HashMap<i64, (Instant, Switches, Vec<String>)>>,
+    /// Set when the program is asked to stop.
+    pub quit: AtomicBool,
+    dirty: AtomicBool,
+}
+
+impl App {
+    pub fn open(paths: Paths) -> Result<AppRef> {
+        paths.ensure()?;
+        let db = Db::open(&paths.db())?;
+        let token = match std::fs::read_to_string(paths.token_file()) {
+            Ok(t) if t.trim().len() >= 32 => t.trim().to_string(),
+            _ => {
+                let t: String = (0..32).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
+                write_private(&paths.token_file(), &t)?;
+                t
+            }
+        };
+        let (bus, _) = broadcast::channel(1024);
+        let computer = crate::switches::computer(&paths);
+        let claude_bin = std::env::var_os("HERSIR_SLIM_CLAUDE_BIN").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let app = Arc::new(App {
+            paths,
+            db,
+            bus,
+            token,
+            port: AtomicU16::new(0),
+            turns: Mutex::new(HashMap::new()),
+            progress: Mutex::new(HashMap::new()),
+            chief: crate::chief::Chief::new(),
+            slots: Arc::new(Semaphore::new(computer.working_at_once)),
+            claude_bin,
+            driving: Mutex::new(HashSet::new()),
+            models: Mutex::new(Vec::new()),
+            switch_cache: Mutex::new(HashMap::new()),
+            quit: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+        });
+        // Many small changes in a burst become one "state" event.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&app);
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let Some(app) = weak.upgrade() else { break };
+                    if app.dirty.swap(false, Ordering::Relaxed) {
+                        let _ = app.bus.send(json!({ "type": "state" }));
+                    }
+                }
+            });
+        }
+        Ok(app)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
+
+    /// Tells every open page that `/api/state` changed.
+    pub fn state_changed(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// A project's switches and the warnings about its file. Read again after `max_age_secs`.
+    pub fn switches(&self, project: &crate::projects::Project, max_age_secs: u64) -> (Switches, Vec<String>) {
+        if let Some((at, s, w)) = self.switch_cache.lock().unwrap().get(&project.id) {
+            if at.elapsed().as_secs() < max_age_secs {
+                return (*s, w.clone());
+            }
+        }
+        let defaults = crate::switches::computer(&self.paths).defaults;
+        let (s, w, _) = crate::switches::for_project(&project.folder, defaults);
+        self.switch_cache.lock().unwrap().insert(project.id, (Instant::now(), s, w.clone()));
+        (s, w)
+    }
+
+    /// The Chief's provider, model and effort; `None` is the CLI's own default.
+    pub fn chief_pick(&self) -> (String, Option<String>, Option<String>) {
+        let get = |k: &str| self.db.kv_get(k).filter(|v| !v.is_empty());
+        (get("chief.provider").unwrap_or_else(|| "claude".into()), get("chief.model"), get("chief.effort"))
+    }
+
+    /// What a session Hersir Slim starts needs to find this same program again.
+    pub fn session_env(&self) -> Vec<(String, String)> {
+        self.paths.home_override().map(|h| vec![("HERSIR_SLIM_HOME".to_string(), h.display().to_string())]).unwrap_or_default()
+    }
+
+    pub fn publish(&self, event: Value) {
+        let _ = self.bus.send(event);
+    }
+
+    /// A line for `get_updates`: what an MCP client should hear the next time it asks.
+    pub fn update(&self, text: &str) {
+        let _ = self.db.with(|c| c.execute("INSERT INTO updates(at, text) VALUES (?1, ?2)", rusqlite::params![now_ms(), text]));
+    }
+
+    pub fn turn_running(&self, key: &str) -> bool {
+        self.turns.lock().unwrap().contains_key(key)
+    }
+
+    /// Sends `control` to the running turn `key`. False when no such turn runs.
+    pub fn control(&self, key: &str, control: Control) -> bool {
+        self.turns.lock().unwrap().get(key).is_some_and(|t| t.control.send(control).is_ok())
+    }
+}
+
+/// Writes a file only its owner can read.
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}

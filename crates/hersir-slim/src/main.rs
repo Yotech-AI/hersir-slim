@@ -1,1 +1,125 @@
-fn main() {}
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use hersir_slim::client::Client;
+use hersir_slim::paths::Paths;
+use serde_json::{json, Value};
+
+/// One chat with a Chief that coordinates your coding CLIs across projects.
+#[derive(Parser)]
+#[command(name = "hersir-slim", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the program in this terminal until Ctrl-C.
+    Serve {
+        /// The port to listen on; another free one is taken when it is in use.
+        #[arg(long, default_value_t = 4517)]
+        port: u16,
+    },
+    /// Open the chat in your browser (starts the program when it isn't running).
+    Open {
+        /// Only print the address.
+        #[arg(long)]
+        print: bool,
+    },
+    /// Say whether the program runs, and where the projects stand.
+    Status,
+    /// Add a project: a folder that is a Git checkout, a repository to clone, or both.
+    Add {
+        folder: String,
+        /// The Git repository's address.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Start the project from zero: a new repository with a first hersir.md.
+        #[arg(long)]
+        create: bool,
+    },
+    /// Say something to the Chief from the command line. The answer appears in the chat.
+    Say { text: Vec<String> },
+    /// Stop the running program.
+    Stop,
+    /// The Chief's tools as an MCP server on standard input and output, for a coding CLI or desktop app.
+    Mcp,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let paths = Paths::from_env();
+    let result = match cli.command {
+        Command::Serve { port } => {
+            tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).with_writer(std::io::stderr).init();
+            tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(hersir_slim::serve(paths, port)))
+        }
+        Command::Mcp => hersir_slim::mcp::run(&paths),
+        other => run(other, &paths),
+    };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(command: Command, paths: &Paths) -> anyhow::Result<()> {
+    match command {
+        Command::Open { print } => {
+            let c = Client::find_or_start(paths)?;
+            println!("{}", c.url());
+            if !print {
+                let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                if std::process::Command::new(opener).arg(c.url()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_err() {
+                    println!("Open that address in your browser.");
+                }
+            }
+        }
+        Command::Status => match Client::find(paths) {
+            None => println!("Hersir Slim isn't running. Start it with `hersir-slim open`."),
+            Some(c) => {
+                let s = c.get("/api/state")?;
+                println!("Hersir Slim runs at http://127.0.0.1:{}/ (open it with `hersir-slim open`).", c.port);
+                println!("The Chief is {}.", if s["chief"]["busy"] == true { "busy" } else { "idle" });
+                let projects = s["projects"].as_array().cloned().unwrap_or_default();
+                if projects.is_empty() {
+                    println!("No projects yet. Add one with `hersir-slim add <folder>`.");
+                }
+                for p in projects {
+                    let job = p["job"]["title"].as_str().map(|t| format!(" — {t}")).unwrap_or_default();
+                    println!("  {:<24} {}{}", p["name"].as_str().unwrap_or(""), p["status"].as_str().unwrap_or(""), job);
+                }
+            }
+        },
+        Command::Add { folder, repo, create } => {
+            let folder = std::path::absolute(hersir_slim::paths::expand(&folder))?;
+            let c = Client::find_or_start(paths)?;
+            let r = c.post("/api/projects", &json!({ "folder": folder, "repo": repo, "create": create }))?;
+            println!("{} {} ({}).", if r["existed"] == true { "Already added:" } else { "Added" }, r["project"]["name"].as_str().unwrap_or(""), r["project"]["folder"].as_str().unwrap_or(""));
+            for n in r["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                println!("{n}");
+            }
+        }
+        Command::Say { text } => {
+            let c = Client::find_or_start(paths)?;
+            c.post("/api/messages", &json!({ "text": text.join(" ") }))?;
+            println!("Sent. The Chief answers in the chat: {}", c.url());
+        }
+        Command::Stop => match Client::find(paths) {
+            None => println!("Hersir Slim isn't running."),
+            Some(c) => {
+                c.post("/api/quit", &json!({}))?;
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if Client::find(paths).is_none() {
+                        break;
+                    }
+                }
+                println!("Stopped.");
+            }
+        },
+        Command::Serve { .. } | Command::Mcp => unreachable!(),
+    }
+    Ok(())
+}

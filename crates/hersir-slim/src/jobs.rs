@@ -1,0 +1,496 @@
+//! A job is one piece of work in one project, on one branch: from the Chief's request, through the coordinator and
+//! the checks, to a pull request or a merge. This list is what replaced the board; the user never sees it as one.
+use std::path::PathBuf;
+
+use anyhow::Result;
+use rusqlite::{params, Row};
+use serde::Serialize;
+
+use crate::app::AppRef;
+use crate::blocks::{self, Status};
+use crate::chief;
+use crate::db::Db;
+use crate::git;
+use crate::paths::now_ms;
+use crate::projects::{self, Project};
+use crate::prompts;
+use crate::provider::{Outcome, TurnSpec};
+use crate::session::{self, project_key, RunSpec};
+use crate::switches::Switches;
+
+/// A job's status is one of:
+/// queued (waits for a free place), working, checking, delivering (pushing, pull request, merge), question (the
+/// coordinator asks), in_review (a pull request waits), merged, done (finished, nothing to deliver), failed,
+/// no_result (the coordinator gave no result block twice), waiting_user (three failed rounds, a check that didn't
+/// count, interrupted), stopped.
+#[derive(Clone, Debug, Serialize)]
+pub struct Job {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: String,
+    pub request: String,
+    pub status: String,
+    pub branch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub tested_sha: Option<String>,
+    pub checks: String,
+    pub rounds: i64,
+    pub nudged: bool,
+    pub question: Option<String>,
+    pub summary: Option<String>,
+    pub pr_url: Option<String>,
+    pub pending: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+const COLS: &str = "id, project_id, title, request, status, branch, commit_sha, tested_sha, checks, rounds, nudged, question, summary, pr_url, pending, created_at, updated_at";
+/// After three rounds that didn't pass, the job waits for the user.
+const MAX_ROUNDS: i64 = 3;
+
+fn row(r: &Row) -> rusqlite::Result<Job> {
+    Ok(Job {
+        id: r.get(0)?, project_id: r.get(1)?, title: r.get(2)?, request: r.get(3)?, status: r.get(4)?, branch: r.get(5)?,
+        commit_sha: r.get(6)?, tested_sha: r.get(7)?, checks: r.get(8)?, rounds: r.get(9)?, nudged: r.get(10)?,
+        question: r.get(11)?, summary: r.get(12)?, pr_url: r.get(13)?, pending: r.get(14)?, created_at: r.get(15)?, updated_at: r.get(16)?,
+    })
+}
+
+pub fn get(db: &Db, id: i64) -> Option<Job> {
+    db.one(&format!("SELECT {COLS} FROM jobs WHERE id = ?1"), [id], row)
+}
+
+pub fn latest(db: &Db, project: i64) -> Option<Job> {
+    db.one(&format!("SELECT {COLS} FROM jobs WHERE project_id = ?1 ORDER BY id DESC LIMIT 1"), [project], row)
+}
+
+pub fn recent(db: &Db, project: i64, n: i64) -> Vec<Job> {
+    db.all(&format!("SELECT {COLS} FROM jobs WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2"), [project, n], row)
+}
+
+/// Nothing more happens to a closed job; a new request starts a new one.
+pub fn is_closed(status: &str) -> bool {
+    matches!(status, "merged" | "done")
+}
+
+fn set_status(app: &AppRef, id: i64, status: &str) {
+    app.db.exec("UPDATE jobs SET status = ?2, updated_at = ?3 WHERE id = ?1", params![id, status, now_ms()]);
+    app.state_changed();
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(10)]
+}
+
+fn label(project: &Project, job: &Job) -> String {
+    format!("{} · job #{} \"{}\"", project.name, job.id, job.title)
+}
+
+/// The job comes to rest in `status`, and the Chief hears why.
+fn rest(app: &AppRef, job_id: i64, status: &str, tell: &str) {
+    set_status(app, job_id, status);
+    chief::event(app, tell);
+}
+
+pub struct Ask {
+    /// What the Chief adds.
+    pub instructions: String,
+    /// The user's own words, passed on as written.
+    pub user_message: Option<String>,
+    pub attachments: Vec<PathBuf>,
+    pub new_job: bool,
+    pub title: Option<String>,
+}
+
+fn compose(ask: &Ask) -> String {
+    let mut out = String::new();
+    if !ask.instructions.trim().is_empty() {
+        out.push_str(&format!("[From the Chief]\n{}", ask.instructions.trim()));
+    }
+    if let Some(u) = ask.user_message.as_deref().filter(|u| !u.trim().is_empty()) {
+        out.push_str(&format!("\n\n[The user's own words, as written]\n{u}"));
+    }
+    if !ask.attachments.is_empty() {
+        let files: Vec<String> = ask.attachments.iter().map(|p| format!("- {}", p.display())).collect();
+        out.push_str(&format!("\n\n[Files the user attached; read them]\n{}", files.join("\n")));
+    }
+    out.trim().to_string()
+}
+
+/// Hands a project's coordinator a request: a new job, a follow-up or an answer on the job in progress, or (when the
+/// coordinator is busy) something it gets as soon as its current step ends. Returns at once with what happened.
+pub fn ask(app: &AppRef, project: &Project, ask: Ask) -> Result<String> {
+    let message = compose(&ask);
+    if message.is_empty() {
+        anyhow::bail!("There is nothing to pass on: give instructions.");
+    }
+    let last = latest(&app.db, project.id);
+    let mut driving = app.driving.lock().unwrap();
+    if driving.contains(&project.id) {
+        if let Some(job) = last {
+            let pending = match job.pending.as_deref() {
+                Some(p) if !p.is_empty() => format!("{p}\n\n---\n\n{message}"),
+                _ => message,
+            };
+            app.db.exec("UPDATE jobs SET pending = ?2 WHERE id = ?1", params![job.id, pending]);
+            return Ok(format!(
+                "{}'s coordinator is busy with job #{} (\"{}\"). It gets this as soon as its current step ends, as a follow-up on that job.",
+                project.name, job.id, job.title
+            ));
+        }
+    }
+    let (job_id, prompt, said) = match last.filter(|j| !ask.new_job && !is_closed(&j.status)) {
+        Some(job) => {
+            let answer = job.status == "question";
+            app.db.exec(
+                "UPDATE jobs SET nudged = 0, rounds = 0, question = NULL, request = request || ?2, updated_at = ?3 WHERE id = ?1",
+                params![job.id, format!("\n\n--- {} ---\n\n{message}", if answer { "Answer" } else { "Follow-up" }), now_ms()],
+            );
+            let branch = job.branch.as_deref().map(|b| format!(", branch `{b}`")).unwrap_or_default();
+            let lead = if answer { "The answer to your question on" } else { "A follow-up on" };
+            (
+                job.id,
+                format!("{lead} job #{} (\"{}\"{branch}). Go on with that job on its branch.\n\n{message}", job.id, job.title),
+                format!("Passed on to {}'s coordinator as {} job #{} (\"{}\").", project.name, if answer { "the answer on" } else { "a follow-up on" }, job.id, job.title),
+            )
+        }
+        None => {
+            let title = ask.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| {
+                let from = ask.user_message.as_deref().filter(|u| !u.trim().is_empty()).unwrap_or(&ask.instructions);
+                from.trim().lines().next().unwrap_or("Job").chars().take(70).collect()
+            });
+            let now = now_ms();
+            let id = app.db.exec(
+                "INSERT INTO jobs(project_id, title, request, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'queued', ?4, ?4)",
+                params![project.id, title, message, now],
+            );
+            (
+                id,
+                format!("New job #{id}: \"{title}\". Start a new branch for it from the up-to-date default branch.\n\n{message}"),
+                format!("{}'s coordinator started on job #{id} (\"{title}\"). You hear when it finishes, asks something or fails.", project.name),
+            )
+        }
+    };
+    driving.insert(project.id);
+    drop(driving);
+    set_status(app, job_id, "queued");
+    let (app, project_id) = (app.clone(), project.id);
+    tokio::spawn(async move {
+        drive(&app, job_id, prompt).await;
+        app.driving.lock().unwrap().remove(&project_id);
+        app.switch_cache.lock().unwrap().remove(&project_id);
+        app.state_changed();
+    });
+    Ok(said)
+}
+
+fn take_pending(app: &AppRef, job_id: i64) -> Option<String> {
+    let p = get(&app.db, job_id)?.pending.filter(|p| !p.trim().is_empty())?;
+    app.db.exec("UPDATE jobs SET pending = NULL, rounds = 0, request = request || ?2 WHERE id = ?1", params![job_id, format!("\n\n--- Follow-up ---\n\n{p}")]);
+    Some(format!("This came in for the same job while you were working. Take it into account, then report again.\n\n{p}"))
+}
+
+/// What a coordinator that starts a fresh session is told about the project's earlier jobs.
+fn earlier_jobs(app: &AppRef, project: &Project, current: i64) -> String {
+    let jobs: Vec<String> = recent(&app.db, project.id, 6).into_iter().filter(|j| j.id != current).map(|j| {
+        format!("- #{} \"{}\": {}{}{}", j.id, j.title, j.status,
+            j.branch.map(|b| format!(", branch `{b}`")).unwrap_or_default(),
+            j.pr_url.map(|u| format!(", {u}")).unwrap_or_default())
+    }).collect();
+    if jobs.is_empty() { String::new() } else { format!("[Earlier jobs in this project, newest first, for your orientation]\n{}\n\n", jobs.join("\n")) }
+}
+
+async fn coordinator_turn(app: &AppRef, job: &Job, prompt: &str, switches: &Switches, default_branch: &str) -> Outcome {
+    let Ok(_place) = app.slots.clone().acquire_owned().await else { return Outcome::default() };
+    let mut outcome = Outcome::default();
+    for attempt in 0..2 {
+        let Some(project) = projects::get(&app.db, job.project_id) else { break };
+        let fresh = project.session_id.is_none();
+        let spec = RunSpec {
+            key: project_key(project.id),
+            role: "coordinator",
+            job_id: Some(job.id),
+            turn: TurnSpec {
+                cwd: project.folder.clone(),
+                session_id: project.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                resume: !fresh,
+                prompt: if fresh { format!("{}{prompt}", earlier_jobs(app, &project, job.id)) } else { prompt.to_string() },
+                system: Some(prompts::coordinator(&project.name, default_branch, switches)),
+                model: project.model.clone(),
+                effort: project.effort.clone(),
+                add_dirs: vec![app.paths.uploads()],
+                env: app.session_env(),
+                ..TurnSpec::default()
+            },
+            project: Some(project.clone()),
+        };
+        outcome = session::run(app, spec, |_| {}).await;
+        if attempt == 0 && !fresh && session::session_lost(&outcome) {
+            projects::set_session(&app.db, project.id, None);
+            continue;
+        }
+        if let Some(id) = outcome.session_id.as_deref().filter(|s| !s.is_empty()) {
+            projects::set_session(&app.db, project.id, Some(id));
+        }
+        break;
+    }
+    outcome
+}
+
+enum Checked {
+    Pass,
+    Fail(String),
+    /// The check ran but can't be trusted, or couldn't run.
+    NotCounted(String),
+    Stopped,
+}
+
+/// A fresh session checks the finished commit in the project's folder. It counts only when the folder ends as it
+/// started: the same commit checked out, no tracked file changed.
+async fn check(app: &AppRef, project: &Project, job: &Job, role: &'static str, commit: &str, default_branch: &str) -> Checked {
+    let Ok(_place) = app.slots.clone().acquire_owned().await else { return Checked::NotCounted("The program is stopping.".into()) };
+    let base = if git::rev(&project.folder, &format!("origin/{default_branch}")).is_some() { format!("origin/{default_branch}") } else { default_branch.to_string() };
+    let branch = job.branch.clone().or_else(|| git::current_branch(&project.folder)).unwrap_or_else(|| "(no branch)".into());
+    let system = match role {
+        "pentester" => prompts::pentester(&project.name, commit, &branch, &base),
+        _ => prompts::tester(&project.name, commit, &branch, &base),
+    };
+    let spec = RunSpec {
+        key: project_key(project.id),
+        role,
+        project: Some(project.clone()),
+        job_id: Some(job.id),
+        turn: TurnSpec {
+            cwd: project.folder.clone(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resume: false,
+            prompt: format!("What was asked (job #{}, \"{}\"):\n\n{}\n\nWhat the coordinator says it did:\n\n{}",
+                job.id, job.title, job.request, job.summary.as_deref().unwrap_or("(no summary)")),
+            system: Some(system),
+            model: project.model.clone(),
+            effort: project.effort.clone(),
+            add_dirs: vec![app.paths.uploads()],
+            env: app.session_env(),
+            ..TurnSpec::default()
+        },
+    };
+    let out = session::run(app, spec, |_| {}).await;
+    if out.stopped {
+        return Checked::Stopped;
+    }
+    if !out.ok {
+        return Checked::NotCounted(format!("The {role} couldn't run. {}", out.error.unwrap_or_default()));
+    }
+    if git::head(&project.folder).as_deref() != Some(commit) {
+        return Checked::NotCounted(format!("The {role} left the folder at another commit than the one it had to check, so its check doesn't count."));
+    }
+    if !git::tracked_clean(&project.folder) {
+        return Checked::NotCounted(format!("The {role} changed files in the folder ({}), so its check doesn't count.", git::changes(&project.folder, 5).join(", ")));
+    }
+    match blocks::check(&out.text) {
+        Some(c) if c.pass => Checked::Pass,
+        Some(c) => Checked::Fail(if c.findings.is_empty() { blocks::without_blocks(&out.text) } else { c.findings }),
+        None => Checked::NotCounted(format!("The {role} gave no verdict.")),
+    }
+}
+
+fn add_check(app: &AppRef, job_id: i64, line: &str) {
+    app.db.exec("UPDATE jobs SET checks = checks || ?2 WHERE id = ?1", params![job_id, format!("{line}\n")]);
+}
+
+/// Takes a job from where it is to where it next has to wait: for the user, for a review, or for nothing.
+async fn drive(app: &AppRef, job_id: i64, first: String) {
+    let mut prompt = first;
+    let mut delivering = false;
+    loop {
+        let (Some(job), Some(project)) = (get(&app.db, job_id), get(&app.db, job_id).and_then(|j| projects::get(&app.db, j.project_id))) else { return };
+        let (switches, _) = app.switches(&project, 0);
+        let default_branch = git::default_branch(&project.folder).unwrap_or_else(|| "main".into());
+        let who = label(&project, &job);
+        set_status(app, job_id, if delivering { "delivering" } else { "working" });
+
+        let out = coordinator_turn(app, &job, &prompt, &switches, &default_branch).await;
+        if out.stopped {
+            set_status(app, job_id, "stopped");
+            return;
+        }
+        if !out.ok {
+            let why = out.error.unwrap_or_else(|| "The coordinator's session ended without an answer.".into());
+            app.db.exec("UPDATE jobs SET summary = ?2 WHERE id = ?1", params![job_id, why]);
+            return rest(app, job_id, "failed", &format!("{who}: the coordinator's session failed. {why}"));
+        }
+        if let Some(p) = take_pending(app, job_id) {
+            prompt = p;
+            delivering = false;
+            continue;
+        }
+        let Some(r) = blocks::result(&out.text) else {
+            if !job.nudged {
+                app.db.exec("UPDATE jobs SET nudged = 1 WHERE id = ?1", [job_id]);
+                prompt = prompts::NUDGE.to_string();
+                continue;
+            }
+            let said: String = blocks::without_blocks(&out.text).chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+            app.db.exec("UPDATE jobs SET summary = ?2 WHERE id = ?1", params![job_id, said]);
+            return rest(app, job_id, "no_result", &format!(
+                "{who}: the coordinator ended twice without saying where the job stands. The end of its last answer:\n\n{said}\n\nAsk it to go on (ask_coordinator) or tell the user."));
+        };
+        app.db.exec(
+            "UPDATE jobs SET nudged = 0, summary = ?2, branch = COALESCE(?3, branch), pr_url = COALESCE(?4, pr_url), question = ?5 WHERE id = ?1",
+            params![job_id, r.summary, r.branch, r.pr, (!r.question.is_empty()).then_some(&r.question)],
+        );
+        match r.status {
+            Some(Status::Question) => {
+                let q = if r.question.is_empty() { r.summary.clone() } else { r.question.clone() };
+                return rest(app, job_id, "question", &format!(
+                    "{who}: the coordinator asks:\n\n{q}\n\nAnswer it yourself with answer_question when the user's words or your memory settle it; otherwise ask the user."));
+            }
+            Some(Status::Failed) | None => {
+                return rest(app, job_id, "failed", &format!("{who}: the coordinator says it couldn't do it.\n\n{}", r.summary));
+            }
+            Some(Status::Finished) => {}
+        }
+        let commit = r.commit.as_deref().and_then(|c| git::rev(&project.folder, c));
+
+        if delivering {
+            return delivered(app, &project, job_id, &switches, &default_branch, r.summary.as_str());
+        }
+
+        // The finished commit has to be what is checked out, with nothing left uncommitted: that is what gets checked.
+        let head = git::head(&project.folder);
+        let problem = match (&commit, &head) {
+            (None, _) => Some("Your result names no commit that exists in this repository. Commit the work and report again with the full hash in `commit:`.".to_string()),
+            (Some(c), Some(h)) if c != h => Some(format!(
+                "Your result names commit {}, but the folder is at {}. The checks run on what is checked out: check out the job's branch at the finished commit and report again.", short(c), short(h))),
+            _ if !git::tracked_clean(&project.folder) => Some(format!(
+                "There are uncommitted changes to tracked files ({}). Commit them or undo them, then report again with the commit.", git::changes(&project.folder, 5).join(", "))),
+            _ => None,
+        };
+        if let Some(p) = problem {
+            if job.rounds + 1 >= MAX_ROUNDS {
+                return rest(app, job_id, "waiting_user", &format!("{who}: the coordinator reported finished {MAX_ROUNDS} times without a clean commit to check. The last problem: {p}"));
+            }
+            app.db.exec("UPDATE jobs SET rounds = rounds + 1 WHERE id = ?1", [job_id]);
+            prompt = p;
+            continue;
+        }
+        let commit = commit.unwrap_or_default();
+        app.db.exec("UPDATE jobs SET commit_sha = ?2 WHERE id = ?1", params![job_id, commit]);
+        let job = get(&app.db, job_id).unwrap_or(job);
+
+        let mut failed: Option<(&str, String)> = None;
+        for (on, role) in [(switches.testing, "tester"), (switches.pentest, "pentester")] {
+            if !on {
+                continue;
+            }
+            set_status(app, job_id, "checking");
+            match check(app, &project, &job, role, &commit, &default_branch).await {
+                Checked::Pass => add_check(app, job_id, &format!("{role}: pass on {}", short(&commit))),
+                Checked::Fail(findings) => {
+                    add_check(app, job_id, &format!("{role}: fail on {}", short(&commit)));
+                    failed = Some((role, findings));
+                    break;
+                }
+                Checked::NotCounted(why) => {
+                    add_check(app, job_id, &format!("{role}: didn't count on {}", short(&commit)));
+                    return rest(app, job_id, "waiting_user", &format!("{who}: {why} The work is at commit {} on branch `{}`. Tell the user, or ask the coordinator to report again to run the checks once more.",
+                        short(&commit), job.branch.as_deref().unwrap_or("?")));
+                }
+                Checked::Stopped => {
+                    set_status(app, job_id, "stopped");
+                    return;
+                }
+            }
+        }
+        if let Some((role, findings)) = failed {
+            if job.rounds + 1 >= MAX_ROUNDS {
+                return rest(app, job_id, "waiting_user", &format!(
+                    "{who}: the {role} failed it {MAX_ROUNDS} times in a row, so it waits for the user now. The last findings:\n\n{findings}\n\nTell the user what is wrong and ask how to go on."));
+            }
+            app.db.exec("UPDATE jobs SET rounds = rounds + 1 WHERE id = ?1", [job_id]);
+            prompt = format!("The {role} checked commit {} and found:\n\n{findings}\n\nFix this on the same branch, commit, and report again with the result block.", short(&commit));
+            continue;
+        }
+        app.db.exec("UPDATE jobs SET tested_sha = ?2, rounds = 0 WHERE id = ?1", params![job_id, commit]);
+        if let Some(p) = take_pending(app, job_id) {
+            prompt = p;
+            continue;
+        }
+        let has_remote = git::origin_url(&project.folder).is_some();
+        match prompts::deliver(&commit, &default_branch, &switches, has_remote) {
+            Some(p) => {
+                delivering = true;
+                prompt = p;
+            }
+            None => {
+                let job = get(&app.db, job_id).unwrap_or(job);
+                let why = if has_remote { "pull-requests and merge are off in its hersir.md" } else { "the project has no remote" };
+                return rest(app, job_id, "done", &format!(
+                    "{who} is finished{}. The work is at commit {} on branch `{}`; nothing was pushed ({why}).\n\nThe coordinator's summary:\n{}",
+                    checks_said(&job), short(&commit), job.branch.as_deref().unwrap_or("?"), job.summary.as_deref().unwrap_or("")));
+            }
+        }
+    }
+}
+
+fn checks_said(job: &Job) -> String {
+    let last: Vec<&str> = job.checks.lines().rev().take(2).collect();
+    if last.is_empty() { " (no checks: testing and pentest are off)".to_string() } else { format!(" and checked ({})", last.into_iter().rev().collect::<Vec<_>>().join("; ")) }
+}
+
+/// After the coordinator pushed, opened the pull request or merged: where the job rests now.
+fn delivered(app: &AppRef, project: &Project, job_id: i64, switches: &Switches, default_branch: &str, summary: &str) {
+    let Some(job) = get(&app.db, job_id) else { return };
+    let who = label(project, &job);
+    let tested = job.tested_sha.clone().unwrap_or_default();
+    let _ = git::fetch(&project.folder);
+    let target = if git::rev(&project.folder, &format!("origin/{default_branch}")).is_some() { format!("origin/{default_branch}") } else { default_branch.to_string() };
+    let merged = !tested.is_empty() && git::merged_into(&project.folder, &tested, &target);
+    let pr = job.pr_url.as_deref().map(|u| format!(" Pull request: {u}.")).unwrap_or_default();
+    let tail = format!("{pr}\n\nThe coordinator's summary:\n{summary}");
+    if merged {
+        rest(app, job_id, "merged", &format!("{who} is finished{} and merged into `{default_branch}`.{tail}", checks_said(&job)));
+    } else if switches.merge {
+        rest(app, job_id, "in_review", &format!("{who} is finished{}, but it isn't merged into `{default_branch}` yet although merge is on.{tail}", checks_said(&job)));
+    } else if job.pr_url.is_some() {
+        rest(app, job_id, "in_review", &format!("{who} is finished{} and waits for review.{tail}", checks_said(&job)));
+    } else {
+        rest(app, job_id, "in_review", &format!("{who} is finished{}. The coordinator gave no pull request address; ask it for one if the user needs it.{tail}", checks_said(&job)));
+    }
+}
+
+/// For jobs whose pull request waits: fetch, and see whether the work got merged.
+pub fn look_for_merges(app: &AppRef) {
+    let waiting = app.db.all(&format!("SELECT {COLS} FROM jobs WHERE status = 'in_review'"), [], row);
+    for job in waiting {
+        let Some(project) = projects::get(&app.db, job.project_id) else { continue };
+        let Some(tested) = job.tested_sha.clone() else { continue };
+        if app.driving.lock().unwrap().contains(&project.id) || git::fetch(&project.folder).is_err() {
+            continue;
+        }
+        let Some(default_branch) = git::default_branch(&project.folder) else { continue };
+        let target = if git::rev(&project.folder, &format!("origin/{default_branch}")).is_some() { format!("origin/{default_branch}") } else { default_branch.clone() };
+        if git::merged_into(&project.folder, &tested, &target) {
+            rest(app, job.id, "merged", &format!("{} was merged into `{default_branch}`.", label(&project, &job)));
+        }
+    }
+}
+
+/// Jobs that were under way when the program last stopped can't still be: they wait for a word to go on.
+pub fn recover(app: &AppRef) {
+    let lost = app.db.all(&format!("SELECT {COLS} FROM jobs WHERE status IN ('queued', 'working', 'checking', 'delivering')"), [], row);
+    for job in &lost {
+        set_status(app, job.id, "waiting_user");
+    }
+    if !lost.is_empty() {
+        let names: Vec<String> = lost.iter().filter_map(|j| projects::get(&app.db, j.project_id).map(|p| label(&p, j))).collect();
+        chief::event(app, &format!(
+            "The program was restarted while work was under way: {}. Nothing is lost, but it stopped. Ask each coordinator to go on (ask_coordinator, job \"continue\") unless the user said otherwise.",
+            names.join("; ")));
+    }
+}
+
+/// Stops what a project's coordinator (or its checker) is doing. False when nothing was running.
+pub fn stop(app: &AppRef, project: &Project) -> bool {
+    app.control(&project_key(project.id), crate::provider::Control::Stop)
+}

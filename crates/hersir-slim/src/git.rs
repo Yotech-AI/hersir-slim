@@ -74,6 +74,17 @@ pub fn is_ancestor(folder: &Path, older: &str, newer: &str) -> bool {
     ok(folder, &["merge-base", "--is-ancestor", older, newer])
 }
 
+/// Whether `commit`'s work is in `target`: it is an ancestor, or (a squash or rebase merge) merging it would change
+/// nothing.
+pub fn merged_into(folder: &Path, commit: &str, target: &str) -> bool {
+    if is_ancestor(folder, commit, target) {
+        return true;
+    }
+    let merged = run(folder, &["merge-tree", "--write-tree", target, commit]);
+    let tree = run(folder, &["rev-parse", &format!("{target}^{{tree}}")]);
+    matches!((merged, tree), (Ok(m), Ok(t)) if m.lines().next() == Some(t.as_str()))
+}
+
 /// No tracked file differs from the last commit. Files Git doesn't know (a test's output) don't count.
 pub fn tracked_clean(folder: &Path) -> bool {
     ok(folder, &["diff", "--quiet", "HEAD"])

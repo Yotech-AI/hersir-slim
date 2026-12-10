@@ -1,0 +1,150 @@
+//! One turn of one session, with everything the program keeps about it: the run (time and tokens), what the
+//! session is doing right now, its recent activity, and its CLI's own questions.
+use rusqlite::params;
+use tokio::sync::mpsc;
+
+use crate::app::{AppRef, Progress, Turn};
+use crate::paths::now_ms;
+use crate::projects::Project;
+use crate::provider::{self, claude, Outcome, TurnEvent, TurnSpec};
+
+pub struct RunSpec {
+    /// `chief`, or `project:<id>`. One turn at a time per key.
+    pub key: String,
+    /// chief | coordinator | tester | pentester
+    pub role: &'static str,
+    pub project: Option<Project>,
+    pub job_id: Option<i64>,
+    pub turn: TurnSpec,
+}
+
+pub fn project_key(id: i64) -> String {
+    format!("project:{id}")
+}
+
+fn activity(app: &AppRef, project: i64, text: &str) {
+    let text: String = text.trim().chars().take(600).collect();
+    if text.is_empty() {
+        return;
+    }
+    let id = app.db.exec("INSERT INTO activity(project_id, at, text) VALUES (?1, ?2, ?3)", params![project, now_ms(), text]);
+    if id % 200 == 0 {
+        app.db.exec("DELETE FROM activity WHERE project_id = ?1 AND id < ?2", params![project, id - 600]);
+    }
+}
+
+fn note(app: &AppRef, spec: &RunSpec, who: &str, ev: &TurnEvent) {
+    let pid = spec.project.as_ref().map(|p| p.id);
+    let tag = if spec.role == "coordinator" || spec.role == "chief" { String::new() } else { format!("{} · ", spec.role) };
+    match ev {
+        TurnEvent::Tool { id, name, summary, sub } => {
+            let Some(pid) = pid else { return };
+            {
+                let mut all = app.progress.lock().unwrap();
+                let p = all.entry(pid).or_default();
+                p.last_event = now_ms();
+                if !sub {
+                    p.text = summary.clone();
+                    if claude::is_sub_agent_tool(name) {
+                        p.sub_agents.push(id.clone());
+                    }
+                }
+            }
+            activity(app, pid, &format!("{tag}{}{summary}", if *sub { "sub-agent · " } else { "" }));
+            app.state_changed();
+        }
+        TurnEvent::ToolDone { id } => {
+            let Some(pid) = pid else { return };
+            let mut all = app.progress.lock().unwrap();
+            if let Some(p) = all.get_mut(&pid) {
+                p.last_event = now_ms();
+                let before = p.sub_agents.len();
+                p.sub_agents.retain(|s| s != id);
+                if p.sub_agents.len() != before {
+                    drop(all);
+                    app.state_changed();
+                }
+            }
+        }
+        TurnEvent::Text(t) => {
+            if let Some(pid) = pid {
+                activity(app, pid, &format!("{tag}{}", crate::blocks::without_blocks(t)));
+                if let Some(p) = app.progress.lock().unwrap().get_mut(&pid) {
+                    p.last_event = now_ms();
+                }
+            }
+        }
+        TurnEvent::Question { request_id, tool, description, can_always } => {
+            app.db.exec(
+                "INSERT INTO questions(at, who, turn_key, request_id, tool, description, can_always) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![now_ms(), who, spec.key, request_id, tool, description, can_always],
+            );
+            app.update(&format!("{who}'s CLI asks permission: {description}"));
+            app.state_changed();
+        }
+        TurnEvent::TextDelta(_) | TurnEvent::Started { .. } => {
+            if let Some(pid) = pid {
+                if let Some(p) = app.progress.lock().unwrap().get_mut(&pid) {
+                    p.last_event = now_ms();
+                }
+            }
+        }
+    }
+}
+
+/// Runs the turn to its end and records it. `on_event` sees every event as it happens.
+pub async fn run(app: &AppRef, spec: RunSpec, mut on_event: impl FnMut(&TurnEvent) + Send) -> Outcome {
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    {
+        let mut turns = app.turns.lock().unwrap();
+        if turns.contains_key(&spec.key) {
+            return Outcome { error: Some("That session is busy with another turn.".into()), ..Outcome::default() };
+        }
+        turns.insert(spec.key.clone(), Turn { control: ctl_tx, since: now_ms() });
+    }
+    let pid = spec.project.as_ref().map(|p| p.id);
+    let who = spec.project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Chief".to_string());
+    let run_id = app.db.exec(
+        "INSERT INTO runs(role, project_id, job_id, provider, model, session_id, started_at) VALUES (?1, ?2, ?3, 'claude', ?4, ?5, ?6)",
+        params![spec.role, pid, spec.job_id, spec.turn.model, spec.turn.session_id, now_ms()],
+    );
+    if let Some(pid) = pid {
+        let now = now_ms();
+        app.progress.lock().unwrap().insert(pid, Progress { text: "starting".into(), since: now, last_event: now, sub_agents: Vec::new() });
+        activity(app, pid, &format!("— the {} starts —", spec.role));
+    }
+    app.state_changed();
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
+    let bin = app.claude_bin.clone();
+    let turn = provider::claude::run_turn(bin.as_deref(), spec.turn.clone(), ev_tx, ctl_rx);
+    let consume = async {
+        while let Some(ev) = ev_rx.recv().await {
+            note(app, &spec, &who, &ev);
+            on_event(&ev);
+        }
+    };
+    let (outcome, ()) = tokio::join!(turn, consume);
+
+    app.turns.lock().unwrap().remove(&spec.key);
+    if let Some(pid) = pid {
+        app.progress.lock().unwrap().remove(&pid);
+    }
+    app.db.exec("UPDATE questions SET status = 'gone' WHERE turn_key = ?1 AND status = 'open'", [&spec.key]);
+    let u = &outcome.usage;
+    app.db.exec(
+        "UPDATE runs SET ended_at = ?2, ok = ?3, model = COALESCE(?4, model), session_id = COALESCE(?5, session_id),
+           input_tokens = ?6, output_tokens = ?7, cached_tokens = ?8, sub_input_tokens = ?9, sub_output_tokens = ?10,
+           sub_cached_tokens = ?11, sub_agents = ?12, cost_usd = ?13, measured = ?14 WHERE id = ?1",
+        params![run_id, now_ms(), outcome.ok, u.model, outcome.session_id, u.input, u.output, u.cached, u.sub_input, u.sub_output,
+            u.sub_cached, u.sub_agents, u.cost, u.measured],
+    );
+    app.state_changed();
+    outcome
+}
+
+/// True when the CLI says the session to continue isn't there (cleared, another computer, another account).
+pub fn session_lost(outcome: &Outcome) -> bool {
+    let e = outcome.error.as_deref().unwrap_or("").to_ascii_lowercase();
+    !outcome.ok && !outcome.stopped && (e.contains("no conversation found") || e.contains("session") && e.contains("not found"))
+}

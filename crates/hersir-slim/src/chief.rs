@@ -1,0 +1,302 @@
+//! The Chief: the one session the user talks to. Its turns run one after another; what arrives meanwhile waits
+//! and goes into the next turn together.
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::app::AppRef;
+use crate::chat;
+use crate::prompts::{self, FROM_PROGRAM, QUIET};
+use crate::projects;
+use crate::provider::{Outcome, TurnEvent, TurnSpec};
+use crate::session::{self, RunSpec};
+
+pub enum Input {
+    /// A message the user sent, by id.
+    User(i64),
+    /// Something the program has to tell: a coordinator finished or asks, a timed check.
+    Event(String),
+}
+
+pub struct Chief {
+    tx: mpsc::UnboundedSender<Input>,
+    rx: Mutex<Option<mpsc::UnboundedReceiver<Input>>>,
+    pub busy: AtomicBool,
+    pub waiting: AtomicUsize,
+    /// The user's messages in the turn that runs now: what `ask_coordinator` carries along, word for word.
+    pub current_user: Mutex<Vec<i64>>,
+}
+
+impl Default for Chief {
+    fn default() -> Self {
+        Chief::new()
+    }
+}
+
+impl Chief {
+    pub fn new() -> Chief {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Chief { tx, rx: Mutex::new(Some(rx)), busy: AtomicBool::new(false), waiting: AtomicUsize::new(0), current_user: Mutex::new(Vec::new()) }
+    }
+
+    fn send(&self, input: Input) {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(input);
+    }
+}
+
+/// The user says something. It is in the chat at once; the Chief answers when its turn comes.
+pub fn say(app: &AppRef, text: &str, attachments: &[String]) -> chat::Message {
+    let m = chat::post(app, "user", text, attachments, false);
+    app.chief.send(Input::User(m.id));
+    app.state_changed();
+    m
+}
+
+/// The program tells the Chief something, and keeps it for MCP clients that ask for updates.
+pub fn event(app: &AppRef, text: &str) {
+    app.update(text);
+    app.chief.send(Input::Event(text.to_string()));
+    app.state_changed();
+}
+
+/// Starts the Chief's loop. Once per program.
+pub fn start(app: &AppRef) {
+    let Some(mut rx) = app.chief.rx.lock().unwrap().take() else { return };
+    let app = app.clone();
+    tokio::spawn(async move {
+        while let Some(first) = rx.recv().await {
+            if matches!(first, Input::Event(_)) {
+                // Events tend to come in bursts; one turn for the lot.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            let mut inputs = vec![first];
+            while let Ok(more) = rx.try_recv() {
+                inputs.push(more);
+            }
+            app.chief.waiting.fetch_sub(inputs.len(), Ordering::Relaxed);
+            app.chief.busy.store(true, Ordering::Relaxed);
+            app.state_changed();
+            turn(&app, inputs).await;
+            app.chief.current_user.lock().unwrap().clear();
+            app.chief.busy.store(false, Ordering::Relaxed);
+            app.state_changed();
+        }
+    });
+}
+
+/// The file that tells the Chief's CLI where Hersir Slim's own tools are. It adds to the user's MCP servers.
+pub fn mcp_config(app: &AppRef) -> PathBuf {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "hersir-slim".into());
+    let env: serde_json::Map<String, serde_json::Value> = app.session_env().into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let config = json!({ "mcpServers": { "hersir-slim": { "command": exe, "args": ["mcp"], "env": env } } });
+    let path = app.paths.mcp_config();
+    let text = config.to_string();
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        let _ = std::fs::write(&path, text);
+    }
+    path
+}
+
+/// A user message as the Chief reads it: the words as written, then what the program adds.
+fn user_part(app: &AppRef, id: i64) -> String {
+    let Some(m) = chat::get(&app.db, id) else { return String::new() };
+    let mut out = m.text.clone();
+    let files: Vec<String> = m.attachments.iter().filter_map(|a| chat::upload(&app.db, a))
+        .map(|u| format!("- {} ({})", u.path.display(), u.name)).collect();
+    if !files.is_empty() {
+        out.push_str(&format!("\n\n[Attached files, added by the program. They go to a coordinator together with the message.]\n{}", files.join("\n")));
+    }
+    for p in mentioned(app, &m.text) {
+        out.push_str(&format!("\n\n[State of @{}, added by the program]\n{}", p.name, crate::state::project_brief(app, &p)));
+    }
+    out
+}
+
+/// The projects a text names with `@name`.
+pub fn mentioned(app: &AppRef, text: &str) -> Vec<projects::Project> {
+    let mut found: Vec<projects::Project> = Vec::new();
+    let all = projects::list(&app.db);
+    for (i, _) in text.match_indices('@') {
+        if i > 0 && text[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric()) {
+            continue; // an e-mail address
+        }
+        let rest = &text[i + 1..];
+        // the longest project name that the text goes on with
+        let hit = all.iter().filter(|p| {
+            rest.len() >= p.name.len()
+                && rest.is_char_boundary(p.name.len())
+                && rest[..p.name.len()].eq_ignore_ascii_case(&p.name)
+                && !rest[p.name.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        }).max_by_key(|p| p.name.len());
+        if let Some(p) = hit {
+            if !found.iter().any(|f| f.id == p.id) {
+                found.push(p.clone());
+            }
+        }
+    }
+    found
+}
+
+/// What a fresh session is told first, so the chat can go on where it was.
+fn handover(app: &AppRef) -> String {
+    let tail = chat::tail(&app.db, 12_000);
+    let chat_part = if tail.is_empty() {
+        "The chat is empty so far.".to_string()
+    } else {
+        format!("The chat so far (the end of it, oldest first):\n\n{tail}")
+    };
+    format!(
+        "{FROM_PROGRAM} You start a fresh session here; for the user the chat simply goes on. Where things stand:\n\n{}\n\n{chat_part}\n\n{FROM_PROGRAM} End of the hand-over. What follows is new.",
+        crate::state::brief(app)
+    )
+}
+
+/// The Chief's answer as it grows: one chat message per turn, written to as the text arrives.
+struct Stream {
+    app: AppRef,
+    /// Shown while it is written. Turns the user didn't start are shown only when they end, if at all.
+    live: bool,
+    id: Option<i64>,
+    done: String,
+    current: String,
+    saved: Instant,
+}
+
+impl Stream {
+    fn text(&self) -> String {
+        match (self.done.is_empty(), self.current.is_empty()) {
+            (_, true) => self.done.clone(),
+            (true, false) => self.current.clone(),
+            (false, false) => format!("{}\n\n{}", self.done, self.current),
+        }
+    }
+
+    fn on(&mut self, ev: &TurnEvent) {
+        match ev {
+            TurnEvent::TextDelta(d) => {
+                let sep = if self.current.is_empty() && !self.done.is_empty() { "\n\n" } else { "" };
+                self.current.push_str(d);
+                self.emit(&format!("{sep}{d}"));
+            }
+            TurnEvent::Text(t) => {
+                if self.current.is_empty() {
+                    // no partial text came for this block
+                    let sep = if self.done.is_empty() { "" } else { "\n\n" };
+                    self.current = t.clone();
+                    self.emit(&format!("{sep}{t}"));
+                }
+                self.done = self.text();
+                self.current.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn emit(&mut self, add: &str) {
+        if !self.live {
+            return;
+        }
+        match self.id {
+            None => self.id = Some(chat::post(&self.app, "chief", &self.text(), &[], true).id),
+            Some(id) => {
+                self.app.publish(json!({ "type": "delta", "id": id, "add": add }));
+                if self.saved.elapsed() > Duration::from_millis(400) {
+                    chat::save_text(&self.app.db, id, &self.text());
+                    self.saved = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn finish(self, outcome: &Outcome) {
+        let mut text = self.text();
+        if text.trim().is_empty() {
+            text = outcome.text.clone();
+        }
+        let quiet = text.contains(QUIET);
+        let text = text.replace(QUIET, "").trim().to_string();
+        match self.id {
+            Some(id) => chat::finish(&self.app, id, &text),
+            None if !text.is_empty() && !(quiet && text.len() < 40) => {
+                chat::post(&self.app, "chief", &text, &[], false);
+            }
+            None => {}
+        }
+        if outcome.stopped {
+            chat::post(&self.app, "note", "Stopped.", &[], false);
+        } else if let Some(e) = outcome.error.as_deref().filter(|_| !outcome.ok) {
+            chat::post(&self.app, "note", &format!("The Chief couldn't finish its answer. {e}"), &[], false);
+        }
+    }
+
+    /// Drops what was shown of a turn that is going to be run again.
+    fn discard(self) {
+        if let Some(id) = self.id {
+            chat::finish(&self.app, id, "");
+            self.app.db.exec("UPDATE messages SET cleared = 1 WHERE id = ?1", [id]);
+            self.app.state_changed();
+        }
+    }
+}
+
+async fn turn(app: &AppRef, inputs: Vec<Input>) {
+    let user_ids: Vec<i64> = inputs.iter().filter_map(|i| if let Input::User(id) = i { Some(*id) } else { None }).collect();
+    let live = !user_ids.is_empty();
+    *app.chief.current_user.lock().unwrap() = user_ids;
+    let parts: Vec<String> = inputs.iter().map(|i| match i {
+        Input::User(id) => user_part(app, *id),
+        Input::Event(t) => format!("{FROM_PROGRAM} {t}"),
+    }).filter(|p| !p.trim().is_empty()).collect();
+    if parts.is_empty() {
+        return;
+    }
+    let prompt = parts.join("\n\n");
+    let (_provider, model, effort) = app.chief_pick();
+
+    for attempt in 0..2 {
+        let session = app.db.kv_get("chief.session").filter(|s| !s.is_empty());
+        let fresh = session.is_none();
+        let spec = RunSpec {
+            key: "chief".into(),
+            role: "chief",
+            project: None,
+            job_id: None,
+            turn: TurnSpec {
+                cwd: app.paths.chief_dir(),
+                session_id: session.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                resume: !fresh,
+                prompt: if fresh { format!("{}\n\n{prompt}", handover(app)) } else { prompt.clone() },
+                system: Some(prompts::chief()),
+                model: model.clone(),
+                effort: effort.clone(),
+                mcp_config: Some(mcp_config(app)),
+                allowed_tools: vec!["mcp__hersir-slim".into()],
+                add_dirs: vec![app.paths.uploads()],
+                env: app.session_env(),
+                ..TurnSpec::default()
+            },
+        };
+        let mut stream = Stream { app: app.clone(), live, id: None, done: String::new(), current: String::new(), saved: Instant::now() };
+        let outcome = session::run(app, spec, |ev| stream.on(ev)).await;
+        if attempt == 0 && !fresh && session::session_lost(&outcome) {
+            app.db.kv_del("chief.session");
+            stream.discard();
+            continue;
+        }
+        if let Some(id) = outcome.session_id.as_deref().filter(|s| !s.is_empty()) {
+            app.db.kv_set("chief.session", id);
+        }
+        stream.finish(&outcome);
+        break;
+    }
+}
+
+/// Makes the Chief's next turn start a fresh session (after "Clear chat", or when its provider changes).
+pub fn fresh_session(app: &AppRef) {
+    app.db.kv_del("chief.session");
+}

@@ -127,6 +127,38 @@ impl Db {
         Ok(f(&conn)?)
     }
 
+    /// Every row of a query. A query that fails gives no rows, and says so in the log.
+    pub fn all<T, P: rusqlite::Params>(&self, sql: &str, p: P, f: impl FnMut(&rusqlite::Row) -> rusqlite::Result<T>) -> Vec<T> {
+        self.with(|c| {
+            let mut s = c.prepare(sql)?;
+            let rows = s.query_map(p, f)?.collect::<rusqlite::Result<Vec<T>>>();
+            rows
+        })
+        .unwrap_or_else(|e| {
+            tracing::error!("query failed: {e}: {sql}");
+            Vec::new()
+        })
+    }
+
+    pub fn one<T, P: rusqlite::Params>(&self, sql: &str, p: P, f: impl FnOnce(&rusqlite::Row) -> rusqlite::Result<T>) -> Option<T> {
+        self.with(|c| c.query_row(sql, p, f).optional()).unwrap_or_else(|e| {
+            tracing::error!("query failed: {e}: {sql}");
+            None
+        })
+    }
+
+    /// Runs a statement; gives the id of the row it inserted, when it inserted one.
+    pub fn exec<P: rusqlite::Params>(&self, sql: &str, p: P) -> i64 {
+        self.with(|c| {
+            c.execute(sql, p)?;
+            Ok(c.last_insert_rowid())
+        })
+        .unwrap_or_else(|e| {
+            tracing::error!("statement failed: {e}: {sql}");
+            0
+        })
+    }
+
     pub fn kv_get(&self, key: &str) -> Option<String> {
         self.with(|c| c.query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0)).optional()).ok().flatten()
     }
