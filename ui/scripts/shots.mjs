@@ -24,7 +24,7 @@ if (!fs.existsSync(path.join(HERE, '..', 'dist', 'index.html'))) {
   process.exit(1);
 }
 
-const mock = await startMock({ port: 0, quiet: true, speed: 16 });
+const mock = await startMock({ port: 0, quiet: true, speed: 16, think: 1200 });
 const base = `http://127.0.0.1:${mock.port}`;
 
 /** Opens the page on a fresh copy of the canned data. */
@@ -60,6 +60,15 @@ const scenes = {
     await page.waitForFunction(() => (document.querySelector('.msg.chief.streaming .md')?.textContent?.length ?? 0) > 330);
   },
 
+  // Before the first word: the real CLI takes some seconds to start.
+  async thinking(page) {
+    await open(page);
+    await answer(page, 'Deny');
+    await page.locator('.composer textarea').fill('@website add a pricing table to the home page');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.thinking[role=status]');
+  },
+
   async mention(page) {
     await open(page);
     await answer(page, 'Deny');
@@ -75,11 +84,22 @@ const scenes = {
     await page.waitForSelector('.picker-pop .efforts');
   },
 
+  async 'picker-more'(page) {
+    await open(page);
+    await answer(page, 'Deny');
+    await page.locator('.pill').click();
+    await page.getByRole('button', { name: /More models/ }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.picker-pop .model').length > 8);
+    await page.keyboard.press('ArrowDown');
+  },
+
   async work(page) {
     await open(page);
     await answer(page, 'Deny');
     await page.locator('.work-line').first().click();
     await page.waitForSelector('.work-log li time');
+    // One of the coordinator's own paragraphs, opened in full.
+    await page.locator('.work-log li.words .work-entry').last().click();
   },
 
   async usage(page) {

@@ -46,6 +46,22 @@ pub async fn serve(paths: paths::Paths, port: u16) -> anyhow::Result<()> {
     tracing::info!("Hersir Slim listens on http://127.0.0.1:{port}/");
     let watch = app.clone();
     tokio::spawn(async move {
+        // Ctrl-C or a polite kill stops it cleanly. A closed terminal doesn't stop it: `open` starts it from one.
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+                loop {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => break,
+                        _ = term.recv() => break,
+                        _ = hup.recv() => {}
+                    }
+                }
+                watch.quit.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
         let _ = tokio::signal::ctrl_c().await;
         watch.quit.store(true, Ordering::Relaxed);
     });
@@ -61,7 +77,7 @@ pub fn refresh_models(app: &app::AppRef) {
     tokio::spawn(async move {
         let found = provider::claude::models(app.claude_bin.as_deref(), &app.paths.chief_dir()).await;
         if !found.is_empty() {
-            *app.models.lock().unwrap() = found;
+            *app.models.lock().unwrap_or_else(|e| e.into_inner()) = found;
             app.state_changed();
         }
     });

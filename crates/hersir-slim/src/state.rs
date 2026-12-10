@@ -53,7 +53,7 @@ pub fn json(app: &AppRef) -> Value {
     let projects: Vec<Value> = projects::list(&app.db).iter().map(|p| {
         let job = jobs::latest(&app.db, p.id);
         let (s, warnings) = app.switches(p, 20);
-        let progress = app.progress.lock().unwrap().get(&p.id).cloned();
+        let progress = app.progress.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id).cloned();
         json!({
             "id": p.id, "name": p.name, "folder": p.folder, "repo": p.repo_url,
             "provider": p.provider, "model": p.model, "effort": p.effort,
@@ -65,7 +65,7 @@ pub fn json(app: &AppRef) -> Value {
             "switches": s, "warnings": warnings,
         })
     }).collect();
-    let models = app.models.lock().unwrap().clone();
+    let models = app.models.lock().unwrap_or_else(|e| e.into_inner()).clone();
     json!({
         "chief": { "busy": app.chief.busy.load(Ordering::Relaxed), "provider": provider, "model": model, "effort": effort,
                    "waiting": app.chief.waiting.load(Ordering::Relaxed) },
@@ -108,7 +108,7 @@ pub fn project_brief(app: &AppRef, p: &Project) -> String {
                 out.push_str(&format!(", {u}"));
             }
             out.push('.');
-            if let Some(g) = app.progress.lock().unwrap().get(&p.id) {
+            if let Some(g) = app.progress.lock().unwrap_or_else(|e| e.into_inner()).get(&p.id) {
                 let quiet = (now_ms() - g.last_event) / 60_000;
                 out.push_str(&format!(" Right now: {}{}{}.", g.text,
                     if g.sub_agents.is_empty() { String::new() } else { format!(", {} sub-agents busy", g.sub_agents.len()) },

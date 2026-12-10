@@ -42,6 +42,10 @@ pub fn current_branch(folder: &Path) -> Option<String> {
 }
 
 pub fn rev(folder: &Path, what: &str) -> Option<String> {
+    // Names come from outside too (a coordinator's answer); one that starts with a dash would be read as an option.
+    if what.is_empty() || what.starts_with('-') {
+        return None;
+    }
     run(folder, &["rev-parse", "--verify", "-q", &format!("{what}^{{commit}}")]).ok().filter(|s| !s.is_empty())
 }
 
@@ -106,7 +110,10 @@ pub fn clone(url: &str, folder: &Path) -> Result<()> {
     let parent = folder.parent().ok_or_else(|| anyhow!("{} has no parent folder", folder.display()))?;
     std::fs::create_dir_all(parent)?;
     let name = folder.file_name().ok_or_else(|| anyhow!("{} has no name", folder.display()))?.to_string_lossy().to_string();
-    run(parent, &["clone", "--quiet", url, &name]).map(|_| ())
+    if url.starts_with('-') {
+        bail!("{url} is not a repository address.");
+    }
+    run(parent, &["clone", "--quiet", "--", url, &name]).map(|_| ())
 }
 
 pub fn init(folder: &Path) -> Result<()> {
@@ -115,6 +122,9 @@ pub fn init(folder: &Path) -> Result<()> {
 }
 
 pub fn set_origin(folder: &Path, url: &str) -> Result<()> {
+    if url.starts_with('-') {
+        bail!("{url} is not a repository address.");
+    }
     if origin_url(folder).is_some() {
         run(folder, &["remote", "set-url", "origin", url]).map(|_| ())
     } else {

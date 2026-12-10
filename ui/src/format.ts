@@ -103,3 +103,18 @@ export async function copyText(text: string): Promise<boolean> {
     return ok;
   }
 }
+
+/** Markdown's marks taken out, for a line of plain text. */
+export function unmarked(text: string): string {
+  return text
+    .replace(/```[\w-]*/g, '')
+    .replace(/[*`]+/g, '')
+    .replace(/^\s*(#+|>|\|?[-:| ]{3,}\|?)\s*/gm, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+}
+
+const EFFORT_LABEL: Record<string, string> = { xhigh: 'X-high' };
+
+export function effortLabel(effort: string): string {
+  return EFFORT_LABEL[effort] ?? (effort ? effort[0].toUpperCase() + effort.slice(1) : effort);
+}

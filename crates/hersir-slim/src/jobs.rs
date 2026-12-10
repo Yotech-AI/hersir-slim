@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
+use futures::FutureExt;
 use rusqlite::{params, Row};
 use serde::Serialize;
 
@@ -127,7 +128,7 @@ pub fn ask(app: &AppRef, project: &Project, ask: Ask) -> Result<String> {
         anyhow::bail!("There is nothing to pass on: give instructions.");
     }
     let last = latest(&app.db, project.id);
-    let mut driving = app.driving.lock().unwrap();
+    let mut driving = app.driving.lock().unwrap_or_else(|e| e.into_inner());
     if driving.contains(&project.id) {
         if let Some(job) = last {
             let pending = match job.pending.as_deref() {
@@ -186,14 +187,30 @@ pub fn ask(app: &AppRef, project: &Project, ask: Ask) -> Result<String> {
     driving.insert(project.id);
     drop(driving);
     set_status(app, job_id, "queued");
-    let (app, project_id) = (app.clone(), project.id);
+    let busy = Driving { app: app.clone(), project: project.id };
+    let (app, name) = (app.clone(), project.name.clone());
     tokio::spawn(async move {
-        drive(&app, job_id, prompt).await;
-        app.driving.lock().unwrap().remove(&project_id);
-        app.switch_cache.lock().unwrap().remove(&project_id);
-        app.state_changed();
+        let _busy = busy;
+        // A fault in the program itself must not leave the job looking busy for ever.
+        if std::panic::AssertUnwindSafe(drive(&app, job_id, prompt)).catch_unwind().await.is_err() {
+            rest(&app, job_id, "failed", &format!("{name} · job #{job_id}: Hersir Slim itself hit a fault while driving this job (its log has the details). The work so far is in the project's folder. Tell the user."));
+        }
     });
     Ok(said)
+}
+
+/// Marks a project as having its job driven. When it goes away, however the driving ends, the project is free again.
+struct Driving {
+    app: AppRef,
+    project: i64,
+}
+
+impl Drop for Driving {
+    fn drop(&mut self) {
+        self.app.driving.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.project);
+        self.app.switch_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.project);
+        self.app.state_changed();
+    }
 }
 
 fn take_pending(app: &AppRef, job_id: i64) -> Option<String> {
@@ -477,7 +494,7 @@ pub fn look_for_merges(app: &AppRef) {
     for job in waiting {
         let Some(project) = projects::get(&app.db, job.project_id) else { continue };
         let Some(tested) = job.tested_sha.clone() else { continue };
-        if app.driving.lock().unwrap().contains(&project.id) || git::fetch(&project.folder).is_err() {
+        if app.driving.lock().unwrap_or_else(|e| e.into_inner()).contains(&project.id) || git::fetch(&project.folder).is_err() {
             continue;
         }
         let Some(default_branch) = git::default_branch(&project.folder) else { continue };

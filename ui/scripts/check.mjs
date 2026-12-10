@@ -13,7 +13,7 @@ if (!fs.existsSync(path.join(HERE, '..', 'dist', 'index.html'))) {
   process.exit(1);
 }
 
-const mock = await startMock({ port: 0, quiet: true, speed: 25 });
+const mock = await startMock({ port: 0, quiet: true, speed: 25, think: 600 });
 const base = `http://127.0.0.1:${mock.port}`;
 const browser = await chromium.launch({ headless: true });
 
@@ -185,28 +185,92 @@ await check('the picker works by keyboard', 'default', async (page) => {
   await page.keyboard.press('Enter');
   await page.waitForSelector('.picker-pop');
   const focused = () => page.evaluate(() => document.activeElement?.textContent ?? '');
+  const downTo = async (start) => {
+    for (let i = 0; i < 30 && !(await focused()).startsWith(start); i++) await page.keyboard.press('ArrowDown');
+    expect((await focused()).startsWith(start), `the arrows never reached "${start}"`);
+  };
   expect((await focused()).startsWith('Opus 5.5'), `the keyboard starts on "${await focused()}", not on what is picked`);
-  for (let i = 0; i < 5; i++) await page.keyboard.press('ArrowDown'); // four effort levels, then Sonnet
-  expect((await focused()).startsWith('Sonnet 5'), `five steps down is "${await focused()}"`);
+  // Default plus the four current models; the nine older ones wait behind "More models".
+  expect((await page.locator('.picker-pop .model').count()) === 5, `${await page.locator('.picker-pop .model').count()} models show at first, not 5`);
+  const levels = await page.locator('.picker-pop .effort').allInnerTexts();
+  expect(levels.join(' ') === 'Default Low Medium High X-high Max', `the effort levels read "${levels.join(' ')}"`);
+  const oneLine = await page.locator('.efforts-levels').evaluate((el) => new Set([...el.children].map((c) => c.offsetTop)).size === 1 && el.scrollWidth <= el.clientWidth);
+  expect(oneLine, 'the effort levels do not fit on one line');
+  await downTo('Sonnet 5.5');
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => document.querySelector('.pill-text')?.textContent === 'Claude · Sonnet 5');
+  await page.waitForFunction(() => document.querySelector('.pill-text')?.textContent === 'Claude · Sonnet 5.5');
   expect((await page.locator('.picker-pop').count()) === 0, 'the list stayed open after picking');
-  await page.waitForFunction(() => [...document.querySelectorAll('.msg.note')].some((el) => el.textContent.includes('Chief now on Claude · Sonnet 5')));
+  await page.waitForFunction(() => [...document.querySelectorAll('.msg.note')].some((el) => el.textContent.includes('Chief now on Claude · Sonnet 5.5')));
   // An effort level, then Esc.
   await page.locator('.pill').focus();
   await page.keyboard.press('ArrowDown');
   await page.waitForSelector('.picker-pop .efforts');
-  await page.keyboard.press('ArrowDown');
-  await page.keyboard.press('ArrowDown'); // Default, then Low
+  await downTo('Low');
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => document.querySelector('.pill-text')?.textContent === 'Claude · Sonnet 5 · low');
+  await page.waitForFunction(() => document.querySelector('.pill-text')?.textContent === 'Claude · Sonnet 5.5 · low');
   await page.keyboard.press('Escape');
   expect((await page.locator('.picker-pop').count()) === 0, 'Esc did not close the picker');
   expect(await page.locator('.pill').evaluate((el) => el === document.activeElement), 'the keyboard did not return to the pill');
-  // A provider that cannot be used is listed with its note and cannot be picked.
+  // "More models" opens in place; an older model that is picked is in view the next time.
   await page.keyboard.press('Enter');
+  await downTo('More models');
+  await page.keyboard.press('Enter');
+  expect((await page.locator('.picker-pop .model').count()) === 14, 'the older models did not show');
+  await downTo('Opus 4.8');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('.pill-text')?.textContent === 'Claude · Opus 4.8');
+  await page.locator('.pill').click();
+  await page.waitForSelector('.picker-pop');
+  expect((await focused()).startsWith('Opus 4.8'), `reopened, the keyboard is on "${await focused()}"`);
+  const inView = await page.evaluate(() => {
+    const pop = document.querySelector('.picker-pop').getBoundingClientRect();
+    const row = document.activeElement.getBoundingClientRect();
+    return pop.height <= innerHeight && pop.top >= 0 && row.top >= pop.top && row.bottom <= pop.bottom;
+  });
+  expect(inView, 'the picked model is outside the list, or the list is taller than the window');
+  // A provider that cannot be used is listed with its note and cannot be picked.
   expect((await page.locator('.prov.off').count()) === 3, 'the unusable providers are not listed');
   expect((await page.locator('.prov.off [data-nav]').count()) === 0, 'an unusable provider can be picked');
+});
+
+await check('a quiet "Thinking" holds the place of the answer, and nothing moves when it starts', 'default', async (page) => {
+  await box(page).fill('@website think first');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.thinking[role=status]');
+  const before = await page.locator('.scroller').evaluate((el) => el.scrollHeight);
+  const top = await page.locator('.msg.chief.streaming').evaluate((el) => el.getBoundingClientRect().top);
+  await page.waitForSelector('.msg.chief.streaming .md-block');
+  const [after, topAfter] = await page.evaluate(() => [
+    document.querySelector('.scroller').scrollHeight,
+    document.querySelector('.msg.chief.streaming').getBoundingClientRect().top,
+  ]);
+  expect(after === before, `the chat grew by ${after - before} px when the first words came`);
+  expect(Math.abs(topAfter - top) < 1, `the answer started ${Math.round(topAfter - top)} px away from the indicator`);
+  await idle(page);
+});
+
+await check('the real program\'s shapes: job states, a pull request, an error note, long activity', 'stress', async (page) => {
+  const lines = (await page.locator('.work-summary').allInnerTexts()).map((t) => t.replace(/\s+/g, ' '));
+  expect(lines.some((t) => t.startsWith('infra · pushing')), `no line says "pushing": ${lines.join(' / ')}`);
+  expect(lines.some((t) => t.startsWith('mobile · waiting for a free place')), 'no line says "waiting for a free place"');
+  const pr = page.locator('.project-pr');
+  expect((await pr.count()) === 1, 'the project in review has no pull request link');
+  expect((await pr.getAttribute('href')) === 'https://github.com/acme/docs/pull/112' && (await pr.getAttribute('target')) === '_blank' && (await pr.getAttribute('rel')) === 'noopener noreferrer', 'the pull request link is not a safe link in a new tab');
+  expect((await page.locator('.project-row', { hasText: 'docs' }).locator('.project-status').innerText()) === 'in review', 'the strip does not show the project status');
+  const note = page.locator('.msg.note').last();
+  expect((await note.locator('code').count()) === 2, 'the note does not show its inline code');
+  // Activity: one line each, however long; the whole text on a click.
+  await page.locator('.work-line').first().click();
+  await page.waitForSelector('.work-entry');
+  const heights = await page.locator('.work-log li').evaluateAll((items) => items.map((li) => li.offsetHeight));
+  expect(Math.max(...heights) < 30, `an activity entry is ${Math.max(...heights)} px high before it is opened`);
+  const words = page.locator('.work-log li.words .work-entry').first();
+  expect((await words.getAttribute('title')).includes('\n'), 'the title does not hold the whole text');
+  await words.click();
+  expect((await words.evaluate((el) => el.closest('li').offsetHeight)) > 60, 'a click did not open the entry');
+  expect((await page.locator('.work-log li.tool').count()) > 5 && (await page.locator('.work-log li.marker').count()) > 1, 'tool lines and marks are not told apart');
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+  expect(!wide, 'something is wider than the window');
 });
 
 await check('search finds text and goes to a loaded message', 'default', async (page) => {

@@ -5,7 +5,7 @@ import { copyText, when, whenExact } from '../format';
 import { splitMentions, splitNames } from '../mentions';
 import { dropMessage, retryMessage, type Outgoing } from '../store';
 import type { Attachment, Message } from '../types';
-import { Mark } from './bits';
+import { InlineCode, Mark } from './bits';
 import { Markdown } from './Markdown';
 
 function CopyButton({ text }: { text: string }) {
@@ -80,7 +80,9 @@ export const MessageRow = memo(function MessageRow({ message, names, last }: Row
   if (speaker === 'note') {
     return (
       <div className="msg note" id={`m-${message.id}`} title={whenExact(message.at)}>
-        {text}
+        <p>
+          <InlineCode text={text} />
+        </p>
       </div>
     );
   }
@@ -110,7 +112,7 @@ export const MessageRow = memo(function MessageRow({ message, names, last }: Row
         <Mark live={streaming} />
       </span>
       <span className="sr-only">Chief</span>
-      {text ? <Markdown text={text} names={names} /> : <div className="md thinking">Working…</div>}
+      {text ? <Markdown text={text} names={names} /> : <div className="md thinking">Thinking…</div>}
       <Attachments list={message.attachments} />
       <div className="acts" aria-hidden={streaming || undefined}>
         {!streaming && (
@@ -155,7 +157,10 @@ export const OutgoingRow = memo(function OutgoingRow({ entry, names }: { entry: 
   );
 });
 
-/** The Chief has started a turn but has not written anything yet. */
+/**
+ * The Chief has started a turn but has not written anything yet: its CLI takes some seconds to start.
+ * It has the shape of an answer of one line, so nothing moves when the first words arrive.
+ */
 export function PendingRow() {
   return (
     <div className="msg chief streaming">
@@ -163,7 +168,7 @@ export function PendingRow() {
         <Mark live />
       </span>
       <div className="md thinking" role="status">
-        Working…
+        Thinking…
       </div>
       <div className="acts" />
     </div>

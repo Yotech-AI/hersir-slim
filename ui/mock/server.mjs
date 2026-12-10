@@ -5,6 +5,7 @@
 //   PORT=9000 MOCK_TOKEN=abc node mock/server.mjs
 //   MOCK_SCENARIO=empty|stress      other canned data
 //   MOCK_SPEED=30                   milliseconds between streamed pieces
+//   MOCK_THINK=1400                 milliseconds before the Chief's first word (the real CLI takes 3 to 10 seconds)
 //
 // Outside docs/api.md there is one extra call, for the screenshot script only:
 //   POST /__mock/reset { "scenario": "default" | "empty" | "stress" }
@@ -18,6 +19,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(HERE, '..', 'dist');
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+
+const CSP =
+  "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -34,14 +38,28 @@ const MIME = {
 
 const SWITCHES = { testing: true, pentest: false, sub_agents: true, pull_requests: true, merge: false, issues: false };
 
+// What the program gives for Claude Code: four current models by short name, then older ones by full id.
+const FIVE = ['low', 'medium', 'high', 'xhigh', 'max'];
+const THREE = ['low', 'medium', 'high'];
+
 function providers() {
   return [
     {
       id: 'claude', name: 'Claude', found: true, usable: true, note: null,
       models: [
-        { value: 'opus', name: 'Opus 5.5', description: 'Most capable, for hard problems', efforts: ['low', 'medium', 'high'] },
-        { value: 'sonnet', name: 'Sonnet 5', description: 'Fast and capable, for everyday work', efforts: ['low', 'medium', 'high'] },
-        { value: 'haiku', name: 'Haiku 4.5', description: 'Fastest, for small tasks', efforts: [] },
+        { value: 'opus', name: 'Opus 5.5', description: 'Most capable, for hard problems', efforts: FIVE },
+        { value: 'fable', name: 'Fable 5.2', description: 'Long, careful work across many files', efforts: FIVE },
+        { value: 'sonnet', name: 'Sonnet 5.5', description: 'Fast and capable, for everyday work', efforts: THREE },
+        { value: 'haiku', name: 'Haiku 5.5', description: 'Fastest, for small tasks', efforts: [] },
+        { value: 'claude-fable-5-1', name: 'Fable 5.1', description: '', efforts: FIVE },
+        { value: 'claude-opus-5', name: 'Opus 5', description: '', efforts: FIVE },
+        { value: 'claude-sonnet-5', name: 'Sonnet 5', description: '', efforts: THREE },
+        { value: 'claude-opus-4-8', name: 'Opus 4.8', description: '', efforts: FIVE },
+        { value: 'claude-opus-4-7', name: 'Opus 4.7', description: '', efforts: THREE },
+        { value: 'claude-sonnet-4-6', name: 'Sonnet 4.6', description: '', efforts: THREE },
+        { value: 'claude-opus-4-5-20251101', name: 'Opus 4.5', description: '', efforts: THREE },
+        { value: 'claude-sonnet-4-5-20250929', name: 'Sonnet 4.5', description: '', efforts: [] },
+        { value: 'claude-haiku-4-5-20251001', name: 'Haiku 4.5', description: '', efforts: [] },
       ],
     },
     { id: 'codex', name: 'Codex', found: true, usable: false, note: 'Not signed in. Run `codex login`.', models: [] },
@@ -160,14 +178,15 @@ function projectsDefault(now) {
     {
       id: 1, name: 'shop-web', folder: '/home/me/Herd/shop-web', repo: 'git@github.com:acme/shop-web.git',
       provider: 'claude', model: null, effort: null, status: 'working',
-      job: { id: 12, title: 'Add dark mode', status: 'working', branch: 'hersir/dark-mode', commit: null, round: 1, since: now - 4 * MIN - 20_000 },
+      job: { id: 12, title: 'Add dark mode', status: 'working', branch: 'hersir/dark-mode', commit: null, round: 1, since: now - 4 * MIN - 20_000, question: null, pr: null },
       progress: { text: 'Bash: npm test', sub_agents: 3, since: now - 4 * MIN - 20_000 },
       switches: { ...SWITCHES }, warnings: [],
     },
     {
       id: 2, name: 'shop-api', folder: '/home/me/Herd/shop-api', repo: 'git@github.com:acme/shop-api.git',
       provider: 'claude', model: 'sonnet', effort: null, status: 'asks',
-      job: { id: 9, title: 'Totals in one currency', status: 'asks', branch: 'hersir/currency-totals', commit: null, round: 0, since: now - 38 * MIN },
+      job: { id: 9, title: 'Totals in one currency', status: 'question', branch: 'hersir/currency-totals', commit: null, round: 0, since: now - 38 * MIN,
+             question: 'Which currency should totals be in, and how many decimals?', pr: null },
       progress: null,
       switches: { ...SWITCHES, pentest: true }, warnings: [],
     },
@@ -179,20 +198,25 @@ function projectsDefault(now) {
   ];
 }
 
+// Lines as the real program gives them: marks of its own, tools (sometimes long, sometimes a
+// sub-agent's or the tester's), and whole paragraphs of the coordinator's own words, with Markdown.
 function activityFor(now) {
   const lines = [
-    'Read: src/theme/tokens.css',
-    'Sub-agent “tokens”: started',
-    'Sub-agent “header switch”: started',
-    'Sub-agent “product pages”: started',
-    'Edit: src/theme/tokens.css',
+    '— the coordinator starts —',
+    'Bash: git status --short && git branch --show-current && git log --oneline -5 && git fetch origin --prune && git switch -c hersir/dark-mode origin/main',
+    'Read: /home/me/Herd/shop-web/src/theme/tokens.css',
+    "I'll split this in three: the colour tokens, the switch in the header, and the product pages.\n\nThe tokens come first, because the other two depend on them. **Plan:**\n\n1. Move the 14 hard-coded colours in `tokens.css` to variables, with a dark set under `prefers-color-scheme`.\n2. Add the switch to `Header.tsx` and remember the choice in `localStorage`.\n3. Walk the product pages for anything that still paints its own colours.",
+    'sub-agent · Read: /home/me/Herd/shop-web/src/components/Header.tsx',
+    'sub-agent · Edit: /home/me/Herd/shop-web/src/theme/tokens.css',
+    'sub-agent · Grep: "#[0-9a-fA-F]{3,6}" in src/pages',
     'Edit: src/components/Header.tsx',
-    'Sub-agent “tokens”: finished, 14 colours now come from variables',
-    'Bash: npm run lint',
-    'Edit: src/pages/Checkout.tsx',
-    'Sub-agent “header switch”: finished',
-    'Bash: git commit -m "Add dark mode tokens and header switch"',
-    'Tester, round 1: the header switch is missing on the checkout page',
+    'Bash: npm run lint -- --max-warnings=0 && npx tsc --noEmit && npm test -- --run src/theme src/components/Header.test.tsx',
+    'The tokens and the switch are in. One thing I did not expect: `Checkout.tsx` renders its own header, so the switch is missing there.',
+    'Bash: git add -A && git commit -m "Add dark mode tokens and header switch"',
+    '— the tester starts, round 1 —',
+    'tester · Bash: npm ci && npm test -- --run',
+    'tester · Read: /home/me/Herd/shop-web/src/pages/Checkout.tsx',
+    '— the tester found 1 thing —',
     'Edit: src/pages/Checkout.tsx',
     'Bash: npm test',
   ];
@@ -241,16 +265,19 @@ function stress(now, base) {
   const long = 'customer-portal-mobile-redesign-2027-experiment';
   base.projects.push(
     { id: 4, name: long, folder: `/home/me/Herd/${long}`, repo: `git@github.com:acme/${long}.git`, provider: 'codex', model: 'gpt-5.5-codex', effort: 'high', status: 'checking',
-      job: { id: 21, title: 'Move the account pages to the new layout', status: 'checking', branch: 'hersir/account-pages-new-layout', commit: '9d1e77a', round: 2, since: now - 71 * MIN },
+      job: { id: 21, title: 'Move the account pages to the new layout', status: 'checking', branch: 'hersir/account-pages-new-layout', commit: '9d1e77a', round: 2, since: now - 71 * MIN, question: null, pr: null },
       progress: { text: 'Tester: npx playwright test --project=chromium --grep "account settings keep their values after a reload"', sub_agents: 0, since: now - 71 * MIN },
       switches: { ...SWITCHES }, warnings: ['Unknown key in hersir.md: "testng"'] },
     { id: 5, name: 'billing', folder: '/home/me/Herd/billing', repo: 'git@github.com:acme/billing.git', provider: 'grok', model: null, effort: null, status: 'waiting',
-      job: { id: 17, title: 'Invoices as PDF', status: 'waiting', branch: 'hersir/invoice-pdf', commit: 'a81b0c2', round: 3, since: now - 3 * HOUR }, progress: null, switches: { ...SWITCHES }, warnings: [] },
+      job: { id: 17, title: 'Invoices as PDF', status: 'waiting_user', branch: 'hersir/invoice-pdf', commit: 'a81b0c2', round: 3, since: now - 3 * HOUR, question: null, pr: null }, progress: null, switches: { ...SWITCHES }, warnings: [] },
     { id: 6, name: 'docs', folder: '/home/me/Herd/docs', repo: 'git@github.com:acme/docs.git', provider: 'opencode', model: null, effort: null, status: 'review',
-      job: { id: 19, title: 'Rewrite the install page', status: 'review', branch: 'hersir/install-page', commit: '77c0d3e', round: 1, since: now - 2 * HOUR }, progress: null, switches: { ...SWITCHES }, warnings: [] },
+      job: { id: 19, title: 'Rewrite the install page', status: 'in_review', branch: 'hersir/install-page', commit: '77c0d3e', round: 1, since: now - 2 * HOUR, question: null, pr: 'https://github.com/acme/docs/pull/112' }, progress: null, switches: { ...SWITCHES }, warnings: [] },
     { id: 7, name: 'infra', folder: '/home/me/Herd/infra', repo: '', provider: 'claude', model: 'haiku', effort: null, status: 'working',
-      job: { id: 22, title: 'Nightly backups of the staging database', status: 'working', branch: 'hersir/staging-backups', commit: null, round: 0, since: now - 40_000 },
-      progress: { text: 'Read: terraform/modules/database/main.tf', sub_agents: 1, since: now - 40_000 }, switches: { ...SWITCHES }, warnings: [] },
+      job: { id: 22, title: 'Nightly backups of the staging database', status: 'delivering', branch: 'hersir/staging-backups', commit: 'c04d2aa', round: 1, since: now - 40_000, question: null, pr: null },
+      progress: { text: 'Bash: git push -u origin hersir/staging-backups', sub_agents: 0, since: now - 40_000 }, switches: { ...SWITCHES }, warnings: [] },
+    { id: 8, name: 'mobile', folder: '/home/me/Herd/mobile', repo: 'git@github.com:acme/mobile.git', provider: 'claude', model: 'claude-opus-4-8', effort: 'xhigh', status: 'working',
+      job: { id: 23, title: 'Offline cart', status: 'queued', branch: null, commit: null, round: 0, since: now - 6 * MIN, question: null, pr: null },
+      progress: null, switches: { ...SWITCHES }, warnings: [] },
   );
   base.questions.push({
     id: 4, who: long, tool: 'Bash',
@@ -299,6 +326,7 @@ function stress(now, base) {
     '> A quote that says something worth keeping apart from the rest.',
   ].join('\n'));
   add('note', `${long}: “Move the account pages to the new layout” failed testing, round 2 of 3`);
+  add('note', "The Chief couldn't finish its answer. Claude Code isn't installed, or `claude` isn't on PATH. Install it and sign in with `claude`.");
   return base;
 }
 
@@ -335,6 +363,7 @@ function scenario(name, now) {
 export function startMock(options = {}) {
   const token = options.token ?? process.env.MOCK_TOKEN ?? 'dev-token';
   const speed = Number(options.speed ?? process.env.MOCK_SPEED ?? 28);
+  const think = Number(options.think ?? process.env.MOCK_THINK ?? 1400);
   const quiet = options.quiet ?? false;
 
   let db;
@@ -402,21 +431,22 @@ export function startMock(options = {}) {
       : 'There is no project yet. Add one with **Add project** in the side strip, or tell me a folder: `add ~/Herd/shop-web`.';
     db.chief.busy = true;
     changed();
-    turn = { message: null, at: 0, text };
-    later(450, () => {
-      const message = say('chief', '', { streaming: true });
-      turn.message = message;
+    const mine = { message: null, at: 0, text };
+    turn = mine;
+    later(think, () => {
+      if (turn !== mine) return; // stopped while thinking
+      mine.message = say('chief', '', { streaming: true });
       step();
     });
 
     function step() {
-      if (!turn) return;
-      if (turn.at >= turn.text.length) return finish();
+      if (turn !== mine) return;
+      if (mine.at >= mine.text.length) return finish();
       const size = 2 + Math.floor(Math.random() * 9);
-      const add = turn.text.slice(turn.at, turn.at + size);
-      turn.at += size;
-      turn.message.text += add;
-      emit({ type: 'delta', id: turn.message.id, add });
+      const add = mine.text.slice(mine.at, mine.at + size);
+      mine.at += size;
+      mine.message.text += add;
+      emit({ type: 'delta', id: mine.message.id, add });
       later(speed, step);
     }
 
@@ -445,9 +475,9 @@ export function startMock(options = {}) {
   function work(project, title, branch) {
     const since = Date.now();
     project.status = 'working';
-    project.job = { id: 30 + project.id, title: title[0].toUpperCase() + title.slice(1), status: 'working', branch, commit: null, round: 0, since };
+    project.job = { id: 30 + project.id, title: title[0].toUpperCase() + title.slice(1), status: 'working', branch, commit: null, round: 0, since, question: null, pr: null };
     project.progress = { text: 'Starting', sub_agents: 0, since };
-    db.activity[project.id] = [{ at: since, text: 'Started on ' + branch }];
+    db.activity[project.id] = [{ at: since, text: '— the coordinator starts —' }];
     changed();
     let i = 0;
     const tick = () => {
@@ -457,12 +487,13 @@ export function startMock(options = {}) {
         project.job.status = 'checking';
         project.job.commit = '3b9e1f4';
         project.progress = { text: 'Tester: npm test', sub_agents: 0, since: Date.now() };
-        db.activity[project.id].push({ at: Date.now(), text: 'Finished: commit 3b9e1f4. The tester starts.' });
+        db.activity[project.id].push({ at: Date.now(), text: '— the tester starts, round 1 —' });
         changed();
         later(6000, () => {
           if (project.status !== 'checking') return;
           project.status = 'review';
-          project.job.status = 'review';
+          project.job.status = 'in_review';
+          project.job.pr = `https://github.com/acme/${project.name}/pull/57`;
           project.progress = null;
           changed();
           say('chief', `${project.name} is done, on branch \`${branch}\`. Commit \`3b9e1f4\` passed testing. Pentest is off.`);
@@ -541,7 +572,9 @@ export function startMock(options = {}) {
     }
     const type = MIME[path.extname(file)] ?? 'application/octet-stream';
     const cache = file.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache';
-    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': cache });
+    const headers = { 'Content-Type': type, 'Cache-Control': cache };
+    if (file.endsWith('index.html')) headers['Content-Security-Policy'] = CSP; // as the real program sets it
+    res.writeHead(200, headers);
     fs.createReadStream(file).pipe(res);
   }
 
@@ -691,7 +724,7 @@ export function startMock(options = {}) {
       if (projectCall[2] === 'stop' && method === 'POST') {
         if (project.status === 'working' || project.status === 'checking') {
           project.status = 'waiting';
-          if (project.job) project.job.status = 'waiting';
+          if (project.job) project.job.status = 'waiting_user';
           project.progress = null;
           (db.activity[project.id] ??= []).push({ at: Date.now(), text: 'Stopped by you' });
           changed();

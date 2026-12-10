@@ -22,7 +22,8 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const lastTop = useRef(0);
+  // Where the chat was scrolled to, and how far it could scroll, when we last looked.
+  const seen = useRef({ top: 0, max: 0 });
   const held = useRef<{ height: number; top: number } | null>(null);
   const [away, setAway] = useState(false);
 
@@ -37,6 +38,10 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
     });
   }, []);
 
+  const look = useCallback((el: HTMLElement) => {
+    seen.current = { top: el.scrollTop, max: el.scrollHeight - el.clientHeight };
+  }, []);
+
   // After every change to what is shown: stay where the reader is.
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -48,7 +53,8 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
     } else if (stick.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages, outbox, pending]);
+    look(el);
+  }, [messages, outbox, pending, look]);
 
   // The same when sizes change without a new message: a picture loads, the text box grows, the window resizes.
   useEffect(() => {
@@ -57,6 +63,7 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
     if (!el || !inner) return;
     const pin = () => {
       if (stick.current) el.scrollTop = el.scrollHeight;
+      look(el);
       // The dock below lines up with the column above, whatever the scroll bar takes.
       el.parentElement?.style.setProperty('--bar', `${el.offsetWidth - el.clientWidth}px`);
     };
@@ -64,21 +71,23 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
     observer.observe(el);
     observer.observe(inner);
     return () => observer.disconnect();
-  }, []);
+  }, [look]);
 
   const onScroll = useCallback(() => {
     const el = scroller.current;
     if (!el) return;
     const top = el.scrollTop;
-    const toEnd = el.scrollHeight - top - el.clientHeight;
-    const movedUp = top < lastTop.current - 1;
+    const max = el.scrollHeight - el.clientHeight;
+    const toEnd = max - top;
+    const movedUp = top < seen.current.top - 1;
+    const resized = Math.abs(max - seen.current.max) > 1;
     // Only the reader moving up lets go of the newest message, however little: otherwise a slow
-    // scroll could never get away from a streaming answer. Moving up while exactly at the end is
-    // the browser adjusting to a size change, and a scroll event that is the echo of our own
-    // pinning does not move up at all; neither lets go.
-    if (movedUp && toEnd > 2) stick.current = false;
+    // scroll could never get away from a streaming answer. When the sizes changed since we last
+    // looked, a move up is the browser fitting the chat to its new height, not the reader, and
+    // a scroll event that echoes our own pinning does not move up at all: neither lets go.
+    if (movedUp && toEnd > 2 && !resized) stick.current = false;
     else if (!movedUp && toEnd < NEAR) stick.current = true;
-    lastTop.current = top;
+    seen.current = { top, max };
     setAway(!stick.current);
     if (top < 400) older();
   }, [older]);
@@ -95,7 +104,8 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
     stick.current = true;
     setAway(false);
     el.scrollTop = el.scrollHeight;
-  }, []);
+    look(el);
+  }, [look]);
 
   useEffect(() => toLatest.on(jump), [jump]);
 
@@ -114,6 +124,7 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
         const row = document.getElementById(`m-${id}`);
         if (!row) return;
         stick.current = false;
+        setAway(true);
         row.scrollIntoView({ block: 'center' });
         row.classList.remove('found');
         void row.offsetWidth; // start the mark again when the same message is found twice

@@ -100,7 +100,7 @@ fn number(args: &Value, key: &str) -> Option<i64> {
 
 /// What `ask_coordinator` carries along from the chat: the user's words in the Chief's current turn, and their files.
 fn from_the_chat(app: &AppRef) -> (Option<String>, Vec<std::path::PathBuf>) {
-    let ids = app.chief.current_user.lock().unwrap().clone();
+    let ids = app.chief.current_user.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let messages: Vec<chat::Message> = ids.iter().filter_map(|id| chat::get(&app.db, *id)).collect();
     let words: Vec<&str> = messages.iter().map(|m| m.text.as_str()).filter(|t| !t.trim().is_empty()).collect();
     let files = messages.iter().flat_map(|m| m.attachments.iter()).filter_map(|a| chat::upload(&app.db, a)).map(|u| u.path).collect();
@@ -222,7 +222,7 @@ pub fn call(app: &AppRef, name: &str, args: &Value) -> Result<String> {
         "set_switch" => {
             let (key, value) = (need(args, "key")?, need(args, "value")?);
             let c = switches::set_computer_line(&app.paths, key, value)?;
-            app.switch_cache.lock().unwrap().clear();
+            app.switch_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let found = if key.to_ascii_lowercase().replace('_', "-") == "projects-in" {
                 let names: Vec<String> = projects::scan(app).into_iter().map(|p| p.name).collect();
                 if names.is_empty() { " No new projects were found there (a project needs a hersir.md in a Git checkout).".to_string() } else { format!(" Picked up: {}.", names.join(", ")) }
@@ -266,7 +266,7 @@ pub fn set_chief_pick(app: &AppRef, provider: &str, model: Option<&str>, effort:
     if provider != "claude" {
         bail!("Only Claude can be used in this version.");
     }
-    let known = app.models.lock().unwrap().clone();
+    let known = app.models.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(m) = model {
         if !known.is_empty() && !known.iter().any(|k| k.value == m) {
             bail!("Claude Code doesn't list a model `{m}`. It lists: {}.", known.iter().map(|k| k.value.as_str()).collect::<Vec<_>>().join(", "));

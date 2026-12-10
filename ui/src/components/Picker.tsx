@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { focusBox } from '../bus';
+import { effortLabel } from '../format';
 import { pickChief, useStore } from '../store';
-import type { Model, Provider } from '../types';
+import type { Chief, Model, Provider } from '../types';
 import { InlineCode, ProviderBadge } from './bits';
 
 const NONE: Provider[] = [];
 
-function title(text: string): string {
-  return text ? text[0].toUpperCase() + text.slice(1) : text;
-}
+/** A CLI lists its current models by a short name and its older ones by their full id: those go behind "More models". */
+const isOlder = (model: Model) => model.value.startsWith('claude-');
 
 /** What the Chief runs on, as a pill in the text box; opens the list of providers and their models. */
 export function Picker() {
@@ -17,6 +17,7 @@ export function Picker() {
   const providers = useStore((s) => s.app?.providers) ?? NONE;
   const [open, setOpen] = useState(false);
   const [unfolded, setUnfolded] = useState<string | null>(null);
+  const [more, setMore] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
   const pill = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -35,7 +36,9 @@ export function Picker() {
     if (!open) return;
     const root = panel.current;
     if (!root) return;
-    (root.querySelector<HTMLElement>('[data-nav][aria-checked="true"]') ?? root.querySelector<HTMLElement>('[data-nav]'))?.focus();
+    const picked = root.querySelector<HTMLElement>('.model[aria-checked="true"]') ?? root.querySelector<HTMLElement>('[data-nav]');
+    picked?.focus();
+    picked?.scrollIntoView({ block: 'nearest' });
   }, [open]);
 
   useEffect(() => {
@@ -48,6 +51,13 @@ export function Picker() {
   }, [open, close]);
 
   if (!chief) return <div className="pill-space" />;
+
+  const toggle = () => {
+    setUnfolded(null);
+    // An older model that is picked must be in view when the list opens.
+    setMore(model ? isOlder(model) : false);
+    setOpen((was) => !was);
+  };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') {
@@ -65,6 +75,7 @@ export function Picker() {
     const at = items.indexOf(document.activeElement as HTMLElement);
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (at + step + items.length) % items.length;
     items[next].focus();
+    items[next].scrollIntoView({ block: 'nearest' });
   };
 
   const choose = (provider: Provider, picked: Model | null) => {
@@ -91,15 +102,11 @@ export function Picker() {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`The Chief runs on ${current?.name ?? chief.provider}, ${model?.name ?? chief.model ?? 'default'}. Change it`}
-        onClick={() => {
-          setUnfolded(null);
-          setOpen((was) => !was);
-        }}
+        onClick={toggle}
         onKeyDown={(event) => {
           if (!open && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
             event.preventDefault();
-            setUnfolded(null);
-            setOpen(true);
+            toggle();
           }
         }}
       >
@@ -111,7 +118,7 @@ export function Picker() {
           {chief.effort && (
             <span className="pill-effort">
               <span className="sep"> · </span>
-              {chief.effort}
+              {effortLabel(chief.effort).toLowerCase()}
             </span>
           )}
         </span>
@@ -135,6 +142,11 @@ export function Picker() {
                 {foldable && <ChevronRight size={14} className={isShown ? 'fold open' : 'fold'} />}
               </>
             );
+            const newer = provider.models.filter((m) => !isOlder(m));
+            const older = provider.models.filter(isOlder);
+            const row = (m: Model) => (
+              <ModelRows key={m.value} provider={provider} model={m} chief={chief} onPick={() => choose(provider, m)} />
+            );
             return (
               <section key={provider.id} className={provider.usable ? 'prov' : 'prov off'} aria-label={provider.name}>
                 {foldable ? (
@@ -152,32 +164,17 @@ export function Picker() {
                       checked={provider.id === chief.provider && chief.model === null}
                       onPick={() => choose(provider, null)}
                     />
-                    {provider.models.map((m) => {
-                      const checked = provider.id === chief.provider && chief.model === m.value;
-                      return (
-                        <div key={m.value}>
-                          <ModelRow name={m.name} description={m.description ?? ''} checked={checked} onPick={() => choose(provider, m)} />
-                          {checked && !!m.efforts?.length && (
-                            <div className="efforts" role="radiogroup" aria-label="Thinking effort">
-                              <span className="efforts-label">Effort</span>
-                              {[null, ...m.efforts].map((effort) => (
-                                <button
-                                  key={effort ?? 'default'}
-                                  type="button"
-                                  className="effort"
-                                  role="radio"
-                                  data-nav
-                                  aria-checked={chief.effort === effort ? 'true' : 'false'}
-                                  onClick={() => void pickChief(provider.id, m.value, effort)}
-                                >
-                                  {effort ? title(effort) : 'Default'}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                    {newer.map(row)}
+                    {older.length > 0 && (
+                      <>
+                        <button type="button" className="more-models" data-nav aria-expanded={more} onClick={() => setMore((was) => !was)}>
+                          <ChevronRight size={14} className={more ? 'fold open' : 'fold'} />
+                          More models
+                          <span className="more-count">{older.length}</span>
+                        </button>
+                        {more && older.map(row)}
+                      </>
+                    )}
                   </div>
                 )}
               </section>
@@ -187,6 +184,38 @@ export function Picker() {
         </div>
       )}
     </div>
+  );
+}
+
+/** A model, and under it its effort levels while it is the one picked. */
+function ModelRows({ provider, model, chief, onPick }: { provider: Provider; model: Model; chief: Chief; onPick: () => void }) {
+  const checked = provider.id === chief.provider && chief.model === model.value;
+  return (
+    <>
+      <ModelRow name={model.name} description={model.description ?? ''} checked={checked} onPick={onPick} />
+      {checked && !!model.efforts?.length && (
+        <div className="efforts">
+          <span className="efforts-label" id="efforts-label">
+            Effort
+          </span>
+          <div className="efforts-levels" role="radiogroup" aria-labelledby="efforts-label">
+            {[null, ...model.efforts].map((effort) => (
+              <button
+                key={effort ?? 'default'}
+                type="button"
+                className="effort"
+                role="radio"
+                data-nav
+                aria-checked={chief.effort === effort ? 'true' : 'false'}
+                onClick={() => void pickChief(provider.id, model.value, effort)}
+              >
+                {effort ? effortLabel(effort) : 'Default'}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 

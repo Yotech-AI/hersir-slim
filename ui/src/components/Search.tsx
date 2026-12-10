@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 
 import { CornerDownLeft, Search as SearchIcon } from 'lucide-react';
 import { api, errorText } from '../api';
 import { toMessage } from '../bus';
-import { when } from '../format';
+import { unmarked, when } from '../format';
 import { getSnapshot } from '../store';
 import type { Message, MessagePage } from '../types';
 import { Dialog } from './Dialog';
@@ -33,15 +33,6 @@ function marked(text: string, query: string): ReactNode[] {
   }
   if (from < text.length) out.push(text.slice(from));
   return out;
-}
-
-/** Markdown's marks taken out, for a line of plain text. */
-function unmarked(text: string): string {
-  return text
-    .replace(/```[\w-]*/g, '')
-    .replace(/[*`]+/g, '')
-    .replace(/^\s*(#+|>|\|?[-:| ]{3,}\|?)\s*/gm, '')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
 }
 
 /** A line or two around the first place the text was found. */

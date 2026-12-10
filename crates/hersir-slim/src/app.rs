@@ -124,14 +124,14 @@ impl App {
 
     /// A project's switches and the warnings about its file. Read again after `max_age_secs`.
     pub fn switches(&self, project: &crate::projects::Project, max_age_secs: u64) -> (Switches, Vec<String>) {
-        if let Some((at, s, w)) = self.switch_cache.lock().unwrap().get(&project.id) {
+        if let Some((at, s, w)) = self.switch_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&project.id) {
             if at.elapsed().as_secs() < max_age_secs {
                 return (*s, w.clone());
             }
         }
         let defaults = crate::switches::computer(&self.paths).defaults;
         let (s, w, _) = crate::switches::for_project(&project.folder, defaults);
-        self.switch_cache.lock().unwrap().insert(project.id, (Instant::now(), s, w.clone()));
+        self.switch_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(project.id, (Instant::now(), s, w.clone()));
         (s, w)
     }
 
@@ -156,12 +156,12 @@ impl App {
     }
 
     pub fn turn_running(&self, key: &str) -> bool {
-        self.turns.lock().unwrap().contains_key(key)
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).contains_key(key)
     }
 
     /// Sends `control` to the running turn `key`. False when no such turn runs.
     pub fn control(&self, key: &str, control: Control) -> bool {
-        self.turns.lock().unwrap().get(key).is_some_and(|t| t.control.send(control).is_ok())
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(key).is_some_and(|t| t.control.send(control).is_ok())
     }
 }
 

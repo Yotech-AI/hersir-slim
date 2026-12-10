@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -66,7 +67,7 @@ pub fn event(app: &AppRef, text: &str) {
 
 /// Starts the Chief's loop. Once per program.
 pub fn start(app: &AppRef) {
-    let Some(mut rx) = app.chief.rx.lock().unwrap().take() else { return };
+    let Some(mut rx) = app.chief.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let app = app.clone();
     tokio::spawn(async move {
         while let Some(first) = rx.recv().await {
@@ -81,8 +82,12 @@ pub fn start(app: &AppRef) {
             app.chief.waiting.fetch_sub(inputs.len(), Ordering::Relaxed);
             app.chief.busy.store(true, Ordering::Relaxed);
             app.state_changed();
-            turn(&app, inputs).await;
-            app.chief.current_user.lock().unwrap().clear();
+            // A fault in the program itself must not leave the Chief looking busy for ever.
+            if std::panic::AssertUnwindSafe(turn(&app, inputs)).catch_unwind().await.is_err() {
+                app.db.exec("UPDATE messages SET streaming = 0 WHERE streaming = 1", []);
+                chat::post(&app, "note", "Something went wrong inside Hersir Slim while the Chief was answering; its log has the details. Your message is in the chat: send it again.", &[], false);
+            }
+            app.chief.current_user.lock().unwrap_or_else(|e| e.into_inner()).clear();
             app.chief.busy.store(false, Ordering::Relaxed);
             app.state_changed();
         }
@@ -251,7 +256,7 @@ impl Stream {
 async fn turn(app: &AppRef, inputs: Vec<Input>) {
     let user_ids: Vec<i64> = inputs.iter().filter_map(|i| if let Input::User(id) = i { Some(*id) } else { None }).collect();
     let live = !user_ids.is_empty();
-    *app.chief.current_user.lock().unwrap() = user_ids;
+    *app.chief.current_user.lock().unwrap_or_else(|e| e.into_inner()) = user_ids;
     let parts: Vec<String> = inputs.iter().map(|i| match i {
         Input::User(id) => user_part(app, *id),
         Input::Event(t) => format!("{FROM_PROGRAM} {t}"),

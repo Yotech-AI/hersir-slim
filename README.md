@@ -107,7 +107,9 @@ It starts the program when it isn't running. An outside client isn't woken when 
 
 ## Your CLI's setup is left alone
 
-- Sessions are started with the unmodified `claude` from your PATH, signed in as you.
+- Sessions are started with the unmodified `claude` from your PATH, signed in as you. They run with the environment
+  of the shell you started Hersir Slim from, so with more than one account (`CLAUDE_CONFIG_DIR`), start it from the
+  shell that has the account you want.
 - Hersir Slim never passes a permission mode, never narrows your MCP servers or settings, and never skips a check.
   It adds: its own tools for the Chief (`--mcp-config`, on top of your servers), each role's instructions
   (`--append-system-prompt`), the folder with your attachments (`--add-dir`), and the model and effort you picked.

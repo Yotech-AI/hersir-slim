@@ -22,11 +22,16 @@ export interface Provider {
 export interface Job {
   id: number;
   title: string;
+  /** queued | working | checking | delivering | question | in_review | failed | no_result | waiting_user */
   status: string;
   branch: string | null;
   commit: string | null;
   round: number;
   since: number;
+  /** What the coordinator asks, when `status` is `question`. */
+  question?: string | null;
+  /** The pull request's address, when there is one. */
+  pr?: string | null;
 }
 
 export interface Progress {

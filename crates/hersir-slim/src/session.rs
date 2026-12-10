@@ -40,7 +40,7 @@ fn note(app: &AppRef, spec: &RunSpec, who: &str, ev: &TurnEvent) {
         TurnEvent::Tool { id, name, summary, sub } => {
             let Some(pid) = pid else { return };
             {
-                let mut all = app.progress.lock().unwrap();
+                let mut all = app.progress.lock().unwrap_or_else(|e| e.into_inner());
                 let p = all.entry(pid).or_default();
                 p.last_event = now_ms();
                 if !sub {
@@ -55,7 +55,7 @@ fn note(app: &AppRef, spec: &RunSpec, who: &str, ev: &TurnEvent) {
         }
         TurnEvent::ToolDone { id } => {
             let Some(pid) = pid else { return };
-            let mut all = app.progress.lock().unwrap();
+            let mut all = app.progress.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = all.get_mut(&pid) {
                 p.last_event = now_ms();
                 let before = p.sub_agents.len();
@@ -69,7 +69,7 @@ fn note(app: &AppRef, spec: &RunSpec, who: &str, ev: &TurnEvent) {
         TurnEvent::Text(t) => {
             if let Some(pid) = pid {
                 activity(app, pid, &format!("{tag}{}", crate::blocks::without_blocks(t)));
-                if let Some(p) = app.progress.lock().unwrap().get_mut(&pid) {
+                if let Some(p) = app.progress.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&pid) {
                     p.last_event = now_ms();
                 }
             }
@@ -84,7 +84,7 @@ fn note(app: &AppRef, spec: &RunSpec, who: &str, ev: &TurnEvent) {
         }
         TurnEvent::TextDelta(_) | TurnEvent::Started { .. } => {
             if let Some(pid) = pid {
-                if let Some(p) = app.progress.lock().unwrap().get_mut(&pid) {
+                if let Some(p) = app.progress.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&pid) {
                     p.last_event = now_ms();
                 }
             }
@@ -92,17 +92,36 @@ fn note(app: &AppRef, spec: &RunSpec, who: &str, ev: &TurnEvent) {
     }
 }
 
+/// A turn that is registered as running. When it goes away, however it ends, the session is free again.
+struct Running {
+    app: AppRef,
+    key: String,
+    project: Option<i64>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.app.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        if let Some(pid) = self.project {
+            self.app.progress.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+        }
+        self.app.db.exec("UPDATE questions SET status = 'gone' WHERE turn_key = ?1 AND status = 'open'", [&self.key]);
+        self.app.state_changed();
+    }
+}
+
 /// Runs the turn to its end and records it. `on_event` sees every event as it happens.
 pub async fn run(app: &AppRef, spec: RunSpec, mut on_event: impl FnMut(&TurnEvent) + Send) -> Outcome {
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     {
-        let mut turns = app.turns.lock().unwrap();
+        let mut turns = app.turns.lock().unwrap_or_else(|e| e.into_inner());
         if turns.contains_key(&spec.key) {
             return Outcome { error: Some("That session is busy with another turn.".into()), ..Outcome::default() };
         }
         turns.insert(spec.key.clone(), Turn { control: ctl_tx, since: now_ms() });
     }
     let pid = spec.project.as_ref().map(|p| p.id);
+    let running = Running { app: app.clone(), key: spec.key.clone(), project: pid };
     let who = spec.project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Chief".to_string());
     let run_id = app.db.exec(
         "INSERT INTO runs(role, project_id, job_id, provider, model, session_id, started_at) VALUES (?1, ?2, ?3, 'claude', ?4, ?5, ?6)",
@@ -110,7 +129,7 @@ pub async fn run(app: &AppRef, spec: RunSpec, mut on_event: impl FnMut(&TurnEven
     );
     if let Some(pid) = pid {
         let now = now_ms();
-        app.progress.lock().unwrap().insert(pid, Progress { text: "starting".into(), since: now, last_event: now, sub_agents: Vec::new() });
+        app.progress.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, Progress { text: "starting".into(), since: now, last_event: now, sub_agents: Vec::new() });
         activity(app, pid, &format!("— the {} starts —", spec.role));
     }
     app.state_changed();
@@ -126,11 +145,7 @@ pub async fn run(app: &AppRef, spec: RunSpec, mut on_event: impl FnMut(&TurnEven
     };
     let (outcome, ()) = tokio::join!(turn, consume);
 
-    app.turns.lock().unwrap().remove(&spec.key);
-    if let Some(pid) = pid {
-        app.progress.lock().unwrap().remove(&pid);
-    }
-    app.db.exec("UPDATE questions SET status = 'gone' WHERE turn_key = ?1 AND status = 'open'", [&spec.key]);
+    drop(running);
     let mut outcome = outcome;
     settle_usage(app, &mut outcome);
     let u = &outcome.usage;
