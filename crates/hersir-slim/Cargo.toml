@@ -1,0 +1,39 @@
+[package]
+name = "hersir-slim"
+description = "One chat with a Chief that coordinates your coding CLIs across projects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hersir_slim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hersir-slim"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.7", features = ["multipart"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+futures = "0.3"
+mime_guess = "2"
+rand = "0.8"
+regex = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2", features = ["json"] }
+uuid = { version = "1", features = ["v4"] }
+which = "6"
+
+[dev-dependencies]
+tempfile = "3"
