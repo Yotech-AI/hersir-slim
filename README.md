@@ -126,7 +126,8 @@ It starts the program when it isn't running. An outside client isn't woken when 
 ## Time and tokens
 
 "Usage" in the side strip shows minutes, tokens and cost per project and per role (Chief, coordinator, sub-agents,
-tester, pentester), as your CLI reports them. Ask the Chief for it too: "what did shop-web cost this week?"
+tester, pentester), as your CLI reports them. Cost is the CLI's own figure at API prices; on a subscription it is
+not what you pay. Ask the Chief for it too: "what did shop-web cost this week?"
 
 ## Where things are
 

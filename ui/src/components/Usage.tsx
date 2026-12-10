@@ -168,7 +168,7 @@ function UsageBody() {
       )}
 
       <p className="usage-foot">
-        Time is how long the sessions ran.
+        Time is how long the sessions ran. Cost is your CLI’s own figure at API prices; on a subscription it is not what you pay.
         {anyUnmeasured && ' “Not measured” means the CLI reported no numbers for those runs.'}
         {anySubAgents && ' Sub-agents’ time and cost are part of the role that started them.'}
         {anyCostless && ' A dash under Cost means the CLI gave no cost; the total leaves those out.'}
