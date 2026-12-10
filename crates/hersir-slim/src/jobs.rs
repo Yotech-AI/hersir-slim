@@ -89,6 +89,23 @@ fn label(project: &Project, job: &Job) -> String {
 }
 
 /// The job comes to rest in `status`, and the Chief hears why.
+/// A job that was stopped says so in the chat, and where its work so far was left. The Chief isn't woken: whoever
+/// stopped it knows, and the Chief sees it in the project's state.
+fn stopped(app: &AppRef, job_id: i64) {
+    set_status(app, job_id, "stopped");
+    let Some(job) = get(&app.db, job_id) else { return };
+    let Some(project) = projects::get(&app.db, job.project_id) else { return };
+    let branch = git::current_branch(&project.folder).map(|b| format!(", on branch `{b}`")).unwrap_or_default();
+    let loose = match git::changes(&project.folder, 500).len() {
+        0 => String::new(),
+        1 => ", with one file changed or added that isn't committed".to_string(),
+        n => format!(", with {n} files changed or added that aren't committed"),
+    };
+    let text = format!("Stopped {}'s job #{} \"{}\". What it had done so far is in the folder{branch}{loose}.", project.name, job.id, job.title);
+    crate::chat::post(app, "note", &text, &[], false);
+    app.update(&text);
+}
+
 fn rest(app: &AppRef, job_id: i64, status: &str, tell: &str) {
     set_status(app, job_id, status);
     chief::event(app, tell);
@@ -358,8 +375,7 @@ async fn drive(app: &AppRef, job_id: i64, first: String) {
 
         let out = coordinator_turn(app, &job, &prompt, &switches, &default_branch).await;
         if out.stopped {
-            set_status(app, job_id, "stopped");
-            return;
+            return stopped(app, job_id);
         }
         if !out.ok {
             let why = out.error.unwrap_or_else(|| "The coordinator's session ended without an answer.".into());
@@ -443,10 +459,7 @@ async fn drive(app: &AppRef, job_id: i64, first: String) {
                     return rest(app, job_id, "waiting_user", &format!("{who}: {why} The work is at commit {} on branch `{}`. Tell the user, or ask the coordinator to report again to run the checks once more.",
                         short(&commit), job.branch.as_deref().unwrap_or("?")));
                 }
-                Checked::Stopped => {
-                    set_status(app, job_id, "stopped");
-                    return;
-                }
+                Checked::Stopped => return stopped(app, job_id),
             }
         }
         if let Some((role, findings)) = failed {

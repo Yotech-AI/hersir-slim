@@ -386,6 +386,8 @@ async fn stopping_and_the_clis_own_questions() {
     w.settled().await;
     assert_eq!(w.job(&p).status, "stopped");
     assert_eq!(state::status(Some(&w.job(&p))), "idle");
+    let note = w.chat().last().unwrap().clone();
+    assert!(note.0 == "note" && note.1.starts_with("Stopped slow's job #1") && note.1.contains("is in the folder, on branch `main`"), "{note:?}");
     assert!(!jobs::stop(&w.app, &p));
 
     // The CLI's own permission question shows in the chat, and the answer goes back into the session.
