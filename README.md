@@ -146,8 +146,12 @@ calls from another website's page are refused.
 
 ## What works
 
-Checked by automated tests against a stand-in for Claude Code (`cargo test`), and by hand with the real Claude Code
-on throwaway repositories:
+Checked by automated tests against a stand-in for Claude Code (`cargo test`, 38 tests; `npm run check` in `ui/`,
+29 checks of the page), and with the real Claude Code on throwaway repositories, through the real page in a headless
+browser: a first run from an empty data folder, jobs with a failed and a passed check, a coordinator's question
+answered through the Chief, a merge to a local remote, two projects at once, stop, a picture, and the timed check.
+Not tried for real: a pull request on GitHub (`gh pr create` is the coordinator's own doing), a real permission
+question from the CLI (the stand-in's is tested), and `hersir-slim open` putting a window on a screen.
 
 - One chat with the Chief: streaming answers, attachments, `@project`, stop, search, clear. The Chief's CLI
   process is kept between messages and started when the page opens, so an answer begins in about a second.
