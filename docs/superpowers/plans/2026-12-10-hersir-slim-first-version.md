@@ -109,9 +109,10 @@ ui/                              the chat page (Vite, React, TypeScript), built 
 - [x] **11. Memory.** List, read, write, search, refuse a secret.
 - [x] **12. HTTP API and events.** State, messages, send, upload, stop, usage, add project, picker, questions, clear
   chat, the event stream; token and origin checks. Tests with the fake.
-- [ ] **13. The chat page.** One chat, `@`, the side strip, work in progress with open and stop, the picker,
+- [x] **13. The chat page.** One chat, `@`, the side strip, work in progress with open and stop, the picker,
   attachments, questions, usage, add project, search. Checked by screenshots against the fake.
 - [x] **14. Real runs.** Two throwaway repositories with local remotes: a job from chat to tested branch on real
   Claude Code; a question; a failing check; usage numbers. Fix what breaks.
 - [ ] **15. README and review.** How to start, what works, what does not. A fresh reviewer on the whole branch.
-- [ ] **Stretch.** Codex as a provider; a Tauri window.
+- [ ] **Stretch.** Codex as a provider; a Tauri window. (Not done. Done instead, for speed: the Chief's CLI
+  process is kept between messages and started when the page opens.)
