@@ -83,31 +83,31 @@ ui/                              the chat page (Vite, React, TypeScript), built 
 ## Tasks
 
 - [x] **0. Probe Claude Code** (flags, events, permission questions, nested runs).
-- [ ] **1. Skeleton.** Workspace, crate, `paths`, `db` with all tables, `events`, `app`. Test: a fresh data folder
+- [x] **1. Skeleton.** Workspace, crate, `paths`, `db` with all tables, `events`, `app`. Test: a fresh data folder
   migrates and reopens.
-- [ ] **2. Switches and Git.** `switches::parse(text) -> (Switches, Vec<String>)`, `ComputerSettings`,
+- [x] **2. Switches and Git.** `switches::parse(text) -> (Switches, Vec<String>)`, `ComputerSettings`,
   `git::*`, `switches::for_project(folder)` in the order remote default, local default, working file. Tests: every
   key, unknown key warns, defaults, the read order on a temp repository.
-- [ ] **3. Projects.** `projects::add(folder, repo)`, `projects::create(folder, repo)`, `projects::scan()`. Tests:
+- [x] **3. Projects.** `projects::add(folder, repo)`, `projects::create(folder, repo)`, `projects::scan()`. Tests:
   add an existing checkout, refuse a non-checkout, create from zero writes and commits `hersir.md`, scan finds a
   folder with `hersir.md`.
-- [ ] **4. Claude provider.** `provider::claude::run_turn(TurnSpec, on_event) -> TurnOutcome`, the event parser,
+- [x] **4. Claude provider.** `provider::claude::run_turn(TurnSpec, on_event) -> TurnOutcome`, the event parser,
   the environment, questions and stop. `tests/fake_claude.py` plays scripted answers. Tests: text deltas, the
   result with usage and sub-agent split, a question answered, a stop, a missing program, a failing exit.
-- [ ] **5. Blocks and prompts.** `blocks::parse_result`, `blocks::parse_check`, the role texts. Tests: each status,
+- [x] **5. Blocks and prompts.** `blocks::parse_result`, `blocks::parse_check`, the role texts. Tests: each status,
   a missing block, a block with other text around it.
-- [ ] **6. Sessions, runs and usage.** `session::run(role, project, job, prompt)` records a run with tokens split by
+- [x] **6. Sessions, runs and usage.** `session::run(role, project, job, prompt)` records a run with tokens split by
   role; `usage::report(from, to)`. Tests on the fake.
-- [ ] **7. Tools and the MCP door.** `tools::list()`, `tools::call(app, name, args)`, `mcp` over stdio. Tests:
+- [x] **7. Tools and the MCP door.** `tools::list()`, `tools::call(app, name, args)`, `mcp` over stdio. Tests:
   initialize, tools/list, tools/call through a running program.
-- [ ] **8. The Chief.** Queue, `@project` state, a turn that streams into the chat, your message carried to
+- [x] **8. The Chief.** Queue, `@project` state, a turn that streams into the chat, your message carried to
   `ask_coordinator`, uploads. Tests: a message makes a Chief answer; a second message queues.
-- [ ] **9. Jobs.** Ask, result, question and answer, checks with rounds, deliver (pull request, merge), merged on
+- [x] **9. Jobs.** Ask, result, question and answer, checks with rounds, deliver (pull request, merge), merged on
   fetch, restart recovery. Tests: each path on the fake, with a temp repository.
-- [ ] **10. Wake and timer.** Events wake the Chief; the timed check finds silence, dead sessions and waiting jobs,
+- [x] **10. Wake and timer.** Events wake the Chief; the timed check finds silence, dead sessions and waiting jobs,
   and says nothing when nothing is new.
-- [ ] **11. Memory.** List, read, write, search, refuse a secret.
-- [ ] **12. HTTP API and events.** State, messages, send, upload, stop, usage, add project, picker, questions, clear
+- [x] **11. Memory.** List, read, write, search, refuse a secret.
+- [x] **12. HTTP API and events.** State, messages, send, upload, stop, usage, add project, picker, questions, clear
   chat, the event stream; token and origin checks. Tests with the fake.
 - [ ] **13. The chat page.** One chat, `@`, the side strip, work in progress with open and stop, the picker,
   attachments, questions, usage, add project, search. Checked by screenshots against the fake.

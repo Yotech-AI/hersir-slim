@@ -226,6 +226,7 @@ pub async fn run_turn(
         let _ = stderr.read_to_string(&mut s).await;
         s
     });
+    let clock = std::time::Instant::now();
     let mut lines = BufReader::new(stdout).lines();
     let mut started = stdin.write_all(INIT.as_bytes()).await.is_ok() && stdin.flush().await.is_ok();
     if let (true, Some(server)) = (started, spec.wait_for_mcp.as_deref()) {
@@ -278,6 +279,8 @@ pub async fn run_turn(
         return fail(plain_error(&err, "Claude Code stopped before it read the message."));
     }
     let _ = stdin.flush().await;
+    let sent_after = clock.elapsed();
+    let mut first_text_after = None;
 
     let mut session_id = None;
     let mut model = None;
@@ -302,6 +305,9 @@ pub async fn run_turn(
                         if let TurnEvent::Started { session_id: s, model: m } = &e {
                             session_id = Some(s.clone()).filter(|s| !s.is_empty());
                             model = m.clone();
+                        }
+                        if first_text_after.is_none() && matches!(e, TurnEvent::TextDelta(_) | TurnEvent::Text(_) | TurnEvent::Tool { .. }) {
+                            first_text_after = Some(clock.elapsed());
                         }
                         let _ = events_tx.send(e);
                     },
@@ -343,6 +349,11 @@ pub async fn run_turn(
         let _ = child.wait().await;
     }
     let err = tokio::time::timeout(Duration::from_secs(2), stderr_text).await.ok().and_then(Result::ok).unwrap_or_default();
+    tracing::info!(
+        "turn in {}: message sent after {:.1}s, first sign of life after {}, ended after {:.1}s",
+        spec.cwd.display(), sent_after.as_secs_f32(),
+        first_text_after.map(|d| format!("{:.1}s", d.as_secs_f32())).unwrap_or_else(|| "never".into()), clock.elapsed().as_secs_f32()
+    );
 
     let Some(r) = result else {
         return Outcome {
@@ -410,7 +421,8 @@ pub async fn models(bin: Option<&Path>, cwd: &Path) -> Vec<ModelOption> {
 pub fn parse_models(response: &Value) -> Vec<ModelOption> {
     let s = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     response.pointer("/response/response/models").and_then(Value::as_array).into_iter().flatten()
-        .filter(|m| !s(m, "value").is_empty())
+        // "default" is the CLI's own choice, which is what picking no model already means.
+        .filter(|m| !s(m, "value").is_empty() && s(m, "value") != "default")
         .map(|m| ModelOption {
             value: s(m, "value"),
             name: Some(s(m, "displayName")).filter(|n| !n.is_empty()).unwrap_or_else(|| s(m, "value")),

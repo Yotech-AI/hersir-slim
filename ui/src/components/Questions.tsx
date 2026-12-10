@@ -10,6 +10,7 @@ export function Questions() {
   if (!questions.length) return null;
   return (
     <div className="questions">
+      {questions.length > 1 && <p className="questions-count">{questions.length} questions wait for your answer</p>}
       {questions.map((question) => (
         <QuestionCard key={question.id} question={question} />
       ))}

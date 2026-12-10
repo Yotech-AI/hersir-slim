@@ -154,10 +154,14 @@ pub fn call(app: &AppRef, name: &str, args: &Value) -> Result<String> {
                 Some("continue") | None => false,
                 Some(other) => bail!("`job` is \"new\" or \"continue\", not \"{other}\"."),
             };
-            let (chat_words, files) = from_the_chat(app);
+            // An outside client passes the user's words itself; the chat's own message is for the Chief in the chat.
+            let (user_message, files) = match text(args, "user_message") {
+                Some(words) => (Some(words.to_string()), Vec::new()),
+                None => from_the_chat(app),
+            };
             jobs::ask(app, &p, jobs::Ask {
                 instructions: text(args, "instructions").unwrap_or("").to_string(),
-                user_message: text(args, "user_message").map(str::to_string).or(chat_words),
+                user_message,
                 attachments: files,
                 new_job,
                 title: text(args, "title").map(str::to_string),

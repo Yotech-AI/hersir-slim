@@ -21,11 +21,14 @@ enum Command {
         #[arg(long, default_value_t = 4517)]
         port: u16,
     },
-    /// Open the chat in your browser (starts the program when it isn't running).
+    /// Open the chat in a window of its own (starts the program when it isn't running).
     Open {
         /// Only print the address.
         #[arg(long)]
         print: bool,
+        /// Open it as a tab in your default browser instead of a window of its own.
+        #[arg(long)]
+        browser: bool,
     },
     /// Say whether the program runs, and where the projects stand.
     Status,
@@ -66,14 +69,20 @@ fn main() {
 
 fn run(command: Command, paths: &Paths) -> anyhow::Result<()> {
     match command {
-        Command::Open { print } => {
+        Command::Open { print, browser } => {
             let c = Client::find_or_start(paths)?;
-            println!("{}", c.url());
-            if !print {
-                let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                if std::process::Command::new(opener).arg(c.url()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_err() {
-                    println!("Open that address in your browser.");
-                }
+            if print {
+                println!("{}", c.url());
+                return Ok(());
+            }
+            let quiet = |cmd: &mut std::process::Command| cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok();
+            // A window of its own, without tabs or an address bar, when a Chromium-family browser is installed.
+            let own_window = !browser && ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "brave", "brave-browser", "microsoft-edge"]
+                .iter().filter_map(|b| which::which(b).ok()).any(|b| quiet(std::process::Command::new(b).arg(format!("--app={}", c.url()))));
+            if !own_window && !quiet(std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(c.url())) {
+                println!("Open this address in your browser: {}", c.url());
+            } else {
+                println!("Hersir Slim is open. (Its address, should you need it: `hersir-slim open --print`.)");
             }
         }
         Command::Status => match Client::find(paths) {

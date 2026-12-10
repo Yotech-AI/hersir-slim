@@ -316,6 +316,17 @@ function scenario(name, now) {
     messages: historyDefault(now),
     activity: { 1: activityFor(now) },
   };
+  if (name === 'long') {
+    // 600 older messages in front of the usual history, to page through with `before=`.
+    const older = [];
+    for (let i = 0; i < 600; i++) {
+      const at = now - 30 * 24 * HOUR + i * 9 * MIN;
+      older.push(i % 2
+        ? { id: i + 1, at, speaker: 'chief', text: `Older answer ${i + 1}. It mentions \`code\`, a **bold** word and enough text to fill a line or two of the reading column, so the page has something to lay out.`, attachments: [], streaming: false }
+        : { id: i + 1, at, speaker: 'user', text: `Older request ${i + 1} for @shop-web`, attachments: [], streaming: false });
+    }
+    base.messages = [...older, ...base.messages.map((m) => ({ ...m, id: m.id + older.length }))];
+  }
   return name === 'stress' ? stress(now, base) : base;
 }
 
@@ -743,6 +754,13 @@ export function startMock(options = {}) {
         port,
         token,
         reset,
+        /** Cuts every open event stream, as when the program restarts. */
+        drop() {
+          for (const res of streams) res.destroy();
+          streams.clear();
+        },
+        /** Makes something happen as the program would by itself. */
+        say,
         close() {
           clearInterval(ping);
           for (const t of timers) clearTimeout(t);

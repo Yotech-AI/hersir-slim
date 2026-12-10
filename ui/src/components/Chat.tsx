@@ -70,10 +70,14 @@ export function Chat({ dock }: { dock: React.ReactNode }) {
     const el = scroller.current;
     if (!el) return;
     const top = el.scrollTop;
-    // Only the reader moving up lets go of the newest message. A scroll event can also be the
-    // echo of our own pinning, looked at after the sizes changed once more: that one must not count.
-    if (el.scrollHeight - top - el.clientHeight < NEAR) stick.current = true;
-    else if (top < lastTop.current - 1) stick.current = false;
+    const toEnd = el.scrollHeight - top - el.clientHeight;
+    const movedUp = top < lastTop.current - 1;
+    // Only the reader moving up lets go of the newest message, however little: otherwise a slow
+    // scroll could never get away from a streaming answer. Moving up while exactly at the end is
+    // the browser adjusting to a size change, and a scroll event that is the echo of our own
+    // pinning does not move up at all; neither lets go.
+    if (movedUp && toEnd > 2) stick.current = false;
+    else if (!movedUp && toEnd < NEAR) stick.current = true;
     lastTop.current = top;
     setAway(!stick.current);
     if (top < 400) older();

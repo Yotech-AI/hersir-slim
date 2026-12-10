@@ -120,7 +120,47 @@ const scenes = {
     await page.waitForTimeout(350);
   },
 
-  // Not asked for, but worth a look: search, the confirm, and long names and long lines everywhere.
+  // Not asked for, but worth a look: older history, files, a failed send, search, the confirm,
+  // and long names and long lines everywhere.
+  async history(page) {
+    await open(page);
+    await answer(page, 'Deny');
+    await page.locator('.scroller').evaluate((el) => {
+      const row = el.querySelector('.attached-image').closest('.msg');
+      el.scrollTop = row.offsetTop - 150;
+    });
+    await page.locator('.msg.user').nth(5).hover();
+  },
+
+  async table(page) {
+    await open(page);
+    await answer(page, 'Deny');
+    await page.locator('.scroller').evaluate((el) => {
+      el.scrollTop = el.querySelector('table').closest('.msg').offsetTop - 120;
+    });
+  },
+
+  async drafts(page) {
+    await open(page);
+    await answer(page, 'Deny');
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+    await page.locator('.composer input[type=file]').setInputFiles([
+      { name: 'sketch.png', mimeType: 'image/png', buffer: png },
+      { name: 'quarterly-export-of-all-invoices-2027-final-version.csv', mimeType: 'text/csv', buffer: Buffer.from('a,b') },
+    ]);
+    await page.waitForFunction(() => document.querySelectorAll('.draft.done').length === 2);
+    await page.locator('.composer textarea').fill('@shop-api the totals in this export are wrong.\nCompare them with the sketch and tell me which rows differ.');
+  },
+
+  async failed(page) {
+    await open(page);
+    await answer(page, 'Deny');
+    await page.route('**/api/messages', (route) => (route.request().method() === 'POST' ? route.abort() : route.continue()));
+    await page.locator('.composer textarea').fill('@shop-web ship it');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.msg.failed');
+  },
+
   async search(page) {
     await open(page);
     await page.keyboard.press('Control+k');

@@ -8,7 +8,8 @@
     "mock": "node mock/server.mjs",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "shots": "vite build && node scripts/shots.mjs"
+    "shots": "vite build && node scripts/shots.mjs",
+    "check": "vite build && node scripts/check.mjs"
   },
   "dependencies": {
     "dompurify": "^3.5.1",

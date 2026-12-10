@@ -559,7 +559,7 @@ kbd {
 
 .msg {
   position: relative;
-  padding-top: 10px;
+  padding-top: 8px;
   scroll-margin: 80px;
 }
 
@@ -620,7 +620,7 @@ kbd {
 
 .chief-mark {
   position: absolute;
-  top: 16px;
+  top: 14px;
   left: -27px;
   color: var(--accent);
 }
@@ -629,7 +629,7 @@ kbd {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 30px;
+  height: 28px;
   margin-top: 2px;
   color: var(--ink-3);
   font-size: 12.5px;
@@ -1197,6 +1197,13 @@ kbd {
   overflow-y: auto;
 }
 
+.questions-count {
+  flex: none;
+  margin: 0 2px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
 .question {
   flex: none;
   padding: 14px 16px;
@@ -1331,7 +1338,7 @@ kbd {
 .work-job {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: 2px 12px;
   min-width: 0;
 }

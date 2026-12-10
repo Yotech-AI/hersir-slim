@@ -23,7 +23,8 @@ that is not the program's own address is refused. Times are Unix milliseconds. E
       "provider": "claude", "model": null, "effort": null,
       "status": "working",            // idle | working | checking | asks | waiting | review
       "job": { "id": 12, "title": "Add dark mode", "status": "working", "branch": "hersir/dark-mode",
-               "commit": null, "round": 0, "since": 1765400000000 },      // or null
+               "commit": null, "round": 0, "since": 1765400000000,
+               "question": null, "pr": null },                            // or null
       "progress": { "text": "Bash: npm test", "sub_agents": 3, "since": 1765400000000 },  // or null
       "switches": { "testing": true, "pentest": false, "sub_agents": true, "pull_requests": true,
                     "merge": false, "issues": false },
@@ -35,6 +36,10 @@ that is not the program's own address is refused. Times are Unix milliseconds. E
   "settings": { "check_every": 15, "working_at_once": 3, "projects_in": ["/home/me/Herd"] }
 }
 ```
+
+`job.status` is one of queued, working, checking, delivering, question, in_review, failed, no_result,
+waiting_user; a job that is merged, done or stopped is not shown (`job` is `null`). `job.question` is what the
+coordinator asks, `job.pr` the pull request's address, when there is one.
 
 `model` and `effort` are `null` when the CLI's own default is used. `status` means: `working` the coordinator is
 busy, `checking` a tester or pentester is, `asks` it has a question for the Chief or you, `waiting` it waits for you
@@ -84,7 +89,8 @@ event stream.
 | `GET /api/projects/<id>/activity` | | `{ "lines": [ { "at", "text" } ] }`, what the coordinator did lately, newest last |
 | `POST /api/questions/<id>` | `{ "allow": true, "always": false }` | Answers a CLI's permission question |
 | `GET /api/usage?from=<ms>&to=<ms>` | | See below |
-| `POST /api/tool/<name>` | the tool's arguments | Calls one of the Chief's tools (used by `hersir-slim mcp`) |
+| `POST /api/tool/<name>` | the tool's arguments | Calls one of the Chief's tools (used by `hersir-slim mcp`) → `{ "text" }` |
+| `POST /api/quit` | | Stops the program (used by `hersir-slim stop`) |
 
 `GET /api/usage` →
 
