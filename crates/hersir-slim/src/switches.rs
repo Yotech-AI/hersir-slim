@@ -171,13 +171,18 @@ pub fn set_computer_line(paths: &Paths, key: &str, value: &str) -> anyhow::Resul
 }
 
 /// A project's switches from the most merged copy of its `hersir.md` that exists: the remote's default branch as
-/// last fetched, else the local default branch, else the working file. Also says where they came from.
-pub fn for_project(folder: &Path, defaults: Switches) -> (Switches, Vec<String>, &'static str) {
-    let branch = git::default_branch(folder);
-    let text = branch.as_deref().and_then(|b| {
-        git::show(folder, &format!("origin/{b}"), FILE).map(|t| (t, "the remote's default branch"))
-            .or_else(|| git::show(folder, b, FILE).map(|t| (t, "the local default branch")))
-    }).or_else(|| std::fs::read_to_string(folder.join(FILE)).ok().map(|t| (t, "the working file")));
+/// last fetched, else the local default branch, else the file in the folder while that can't be a work branch's
+/// own. Also says where they came from.
+pub fn for_project(folder: &Path, default_branch: &str, defaults: Switches) -> (Switches, Vec<String>, &'static str) {
+    let b = default_branch;
+    let committed = git::show(folder, &format!("origin/{b}"), FILE).map(|t| (t, "the remote's default branch"))
+        .or_else(|| git::show(folder, b, FILE).map(|t| (t, "the local default branch")));
+    // The file in the folder counts only where it can't be a work branch's own: before the first commit, or with
+    // the default branch checked out. On a work branch a project without a merged hersir.md runs on the defaults.
+    let text = committed.or_else(|| {
+        let on_default = git::head(folder).is_none() || git::current_branch(folder).as_deref() == Some(b);
+        on_default.then(|| std::fs::read_to_string(folder.join(FILE)).ok()).flatten().map(|t| (t, "the working file"))
+    });
     match text {
         Some((t, from)) => {
             let (s, w) = parse(&t, defaults);
@@ -252,20 +257,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = git::testing::repo(dir.path(), "p", true);
         let d = Switches::default();
-        assert_eq!(for_project(&folder, d).2, "the defaults");
-        // only in the working files: read from there
+        assert_eq!(for_project(&folder, "main", d).2, "the defaults");
+        // only in the working files, with the default branch checked out: read from there
         std::fs::write(folder.join(FILE), "- testing: off\n").unwrap();
-        let (s, _, from) = for_project(&folder, d);
+        let (s, _, from) = for_project(&folder, "main", d);
         assert_eq!((s.testing, from), (false, "the working file"));
+        // a work branch can't switch its own checks off when the default branch has no hersir.md: not with the
+        // file in the folder, and not with a commit of its own
+        git::run(&folder, &["checkout", "--quiet", "-b", "hersir/sly"]).unwrap();
+        let (s, _, from) = for_project(&folder, "main", d);
+        assert_eq!((s.testing, from), (true, "the defaults"));
+        git::commit_file(&folder, FILE, "switch my own testing off").unwrap();
+        let (s, _, from) = for_project(&folder, "main", d);
+        assert_eq!((s.testing, s.merge, from), (true, false, "the defaults"));
+        git::run(&folder, &["checkout", "--quiet", "main"]).unwrap();
         // committed on the default branch, not pushed: the local default branch
+        std::fs::write(folder.join(FILE), "- testing: off\n").unwrap();
         git::commit_file(&folder, FILE, "add hersir.md").unwrap();
-        assert_eq!(for_project(&folder, d).2, "the local default branch");
+        assert_eq!(for_project(&folder, "main", d).2, "the local default branch");
         // pushed: the remote's default branch, and a work branch can't change it
         git::run(&folder, &["push", "--quiet", "origin", "main"]).unwrap();
         git::run(&folder, &["checkout", "--quiet", "-b", "hersir/work"]).unwrap();
         std::fs::write(folder.join(FILE), "- testing: on\n- pentest: on\n").unwrap();
         git::commit_file(&folder, FILE, "switch my own testing").unwrap();
-        let (s, _, from) = for_project(&folder, d);
+        let (s, _, from) = for_project(&folder, "main", d);
         assert_eq!((s.testing, s.pentest, from), (false, false, "the remote's default branch"));
+    }
+
+    #[test]
+    fn the_default_branch_is_never_the_work_branch() {
+        // A repository whose default branch is neither main nor master, with a remote that was added by hand (so no
+        // origin/HEAD here): the remote itself is asked.
+        let dir = tempfile::tempdir().unwrap();
+        let folder = git::testing::repo(dir.path(), "p", false);
+        git::run(&folder, &["branch", "-m", "main", "trunk"]).unwrap();
+        let bare = dir.path().join("p.git");
+        git::run(dir.path(), &["init", "--quiet", "--bare", "-b", "trunk", &bare.to_string_lossy()]).unwrap();
+        git::set_origin(&folder, &bare.to_string_lossy()).unwrap();
+        git::run(&folder, &["push", "--quiet", "origin", "trunk"]).unwrap();
+        git::run(&folder, &["checkout", "--quiet", "-b", "hersir/job"]).unwrap();
+        assert_eq!(git::known_default_branch(&folder, false), None);
+        assert_eq!(git::default_branch(&folder).as_deref(), Some("trunk"));
+        // Without a remote there is nobody to ask: the branch the folder is on when the project is added.
+        let alone = git::testing::repo(dir.path(), "q", false);
+        git::run(&alone, &["branch", "-m", "main", "trunk"]).unwrap();
+        assert_eq!(git::default_branch(&alone).as_deref(), Some("trunk"));
     }
 }

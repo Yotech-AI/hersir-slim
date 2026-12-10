@@ -555,6 +555,7 @@ dependencies = [
  "clap",
  "dirs",
  "futures",
+ "libc",
  "mime_guess",
  "rand",
  "rusqlite",

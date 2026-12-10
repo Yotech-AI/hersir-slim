@@ -106,6 +106,8 @@ const SCHEMA: &[&str] = &[
     );
     CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     "#,
+    // The default branch is decided when a project is added, never from whatever is checked out during a job.
+    "ALTER TABLE projects ADD COLUMN default_branch TEXT;",
 ];
 
 impl Db {

@@ -369,7 +369,7 @@ async fn drive(app: &AppRef, job_id: i64, first: String) {
     loop {
         let (Some(job), Some(project)) = (get(&app.db, job_id), get(&app.db, job_id).and_then(|j| projects::get(&app.db, j.project_id))) else { return };
         let (switches, _) = app.switches(&project, 0);
-        let default_branch = git::default_branch(&project.folder).unwrap_or_else(|| "main".into());
+        let default_branch = projects::default_branch(&app.db, &project);
         let who = label(&project, &job);
         set_status(app, job_id, if delivering { "delivering" } else { "working" });
 
@@ -507,11 +507,16 @@ fn delivered(app: &AppRef, project: &Project, job_id: i64, switches: &Switches, 
     let Some(job) = get(&app.db, job_id) else { return };
     let who = label(project, &job);
     let tested = job.tested_sha.clone().unwrap_or_default();
-    let _ = git::fetch(&project.folder);
+    // Asking the remote can take a while; the other sessions go on meanwhile.
+    let fetched = tokio::task::block_in_place(|| git::fetch(&project.folder));
     let target = if git::rev(&project.folder, &format!("origin/{default_branch}")).is_some() { format!("origin/{default_branch}") } else { default_branch.to_string() };
     let merged = !tested.is_empty() && git::merged_into(&project.folder, &tested, &target);
     let pr = job.pr_url.as_deref().map(|u| format!(" Pull request: {u}.")).unwrap_or_default();
-    let tail = format!("{pr}\n\nThe coordinator's summary:\n{summary}");
+    let unreached = match &fetched {
+        Err(e) if !merged => format!(" The remote couldn't be asked just now ({}), so this goes by the copy in the folder.", e.to_string().lines().next().unwrap_or("no answer")),
+        _ => String::new(),
+    };
+    let tail = format!("{pr}{unreached}\n\nThe coordinator's summary:\n{summary}");
     if merged {
         rest(app, job_id, "merged", &format!("{who} is finished{} and merged into `{default_branch}`.{tail}", checks_said(&job)));
     } else if switches.merge {
@@ -532,7 +537,7 @@ pub fn look_for_merges(app: &AppRef) {
         if app.driving.lock().unwrap_or_else(|e| e.into_inner()).contains(&project.id) || git::fetch(&project.folder).is_err() {
             continue;
         }
-        let Some(default_branch) = git::default_branch(&project.folder) else { continue };
+        let default_branch = projects::default_branch(&app.db, &project);
         let target = if git::rev(&project.folder, &format!("origin/{default_branch}")).is_some() { format!("origin/{default_branch}") } else { default_branch.clone() };
         if git::merged_into(&project.folder, &tested, &target) {
             rest(app, job.id, "merged", &format!("{} was merged into `{default_branch}`.", label(&project, &job)));

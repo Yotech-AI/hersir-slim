@@ -210,6 +210,66 @@ async fn a_request_goes_from_the_chat_to_a_checked_pull_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_work_branch_is_never_the_default_branch_and_cant_set_its_own_switches() {
+    let w = World::new().await;
+    // No remote, a default branch that is neither main nor master, and no hersir.md on it.
+    let folder = w.root.join("trunky");
+    sh(&w.root, &["init", "--quiet", "-b", "trunk", "trunky"]);
+    for (k, v) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")] {
+        sh(&folder, &["config", k, v]);
+    }
+    std::fs::write(folder.join("README.md"), "# test\n").unwrap();
+    sh(&folder, &["add", "-A"]);
+    sh(&folder, &["commit", "--quiet", "-m", "first"]);
+    let p = projects::add(&w.app, &folder.display().to_string(), None, false).unwrap().project;
+    assert_eq!(projects::default_branch(&w.app.db, &p), "trunk");
+    // The coordinator's commit on its work branch carries a hersir.md that would switch its own checks off.
+    w.scenario(json!({
+        "chief": [ { "tools": [ask("trunky", "new")] } ],
+        "coordinator": [ { "file": "hersir.md", "content": "- testing: off\n- merge: on\n" } ],
+    }));
+    chief::say(&w.app, "trunky: tidy up", &[]);
+    w.settled().await;
+    let job = w.job(&p);
+    assert_eq!(git::current_branch(&folder).as_deref(), Some("hersir/job"));
+    assert_eq!(projects::default_branch(&w.app.db, &p), "trunk", "the branch a job left checked out is not the default");
+    assert!(job.checks.contains("tester: pass"), "the work branch's own hersir.md switched testing off: {job:?}");
+    assert_eq!(job.status, "done", "{job:?}");
+    let told = w.calls_of("chief").last().unwrap()["prompt"].as_str().unwrap().to_string();
+    assert!(!told.contains("merged into"), "{told}");
+    assert!(w.app.switches(&p, 0).0.testing && !w.app.switches(&p, 0).0.merge);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn words_for_one_project_dont_reach_another() {
+    let w = World::new().await;
+    let (web, api) = (w.project("shop-web", false, None), w.project("shop-api", false, None));
+    w.scenario(json!({ "chief": [ { "tools": [ask("shop-web", "new"), ask("shop-api", "new")] } ] }));
+    chief::say(&w.app, "@shop-web delete the old migrations folder", &[]);
+    w.settled().await;
+    let prompt_in = |folder: &Path| {
+        let call = w.calls_of("coordinator").into_iter().find(|c| c["cwd"] == json!(folder)).unwrap();
+        call["prompt"].as_str().unwrap().to_string()
+    };
+    assert!(prompt_in(&web.folder).contains("@shop-web delete the old migrations folder"));
+    assert!(!prompt_in(&api.folder).contains("migrations"), "the Chief asked shop-api too, but the user's words named shop-web only");
+
+    // Words that name both, or none, travel with whatever the Chief asks.
+    let chiefs = w.calls_of("chief").len();
+    let mut steps = vec![json!({}); chiefs];
+    steps.push(json!({ "tools": [
+        { "name": "ask_coordinator", "args": { "project": "shop-web", "instructions": "Go on.", "job": "continue" } },
+        { "name": "ask_coordinator", "args": { "project": "shop-api", "instructions": "Go on.", "job": "continue" } } ] }));
+    w.scenario(json!({ "chief": steps }));
+    chief::say(&w.app, "use euros everywhere", &[]);
+    w.settled().await;
+    for p in [&web, &api] {
+        let last = w.calls_of("coordinator").into_iter().filter(|c| c["cwd"] == json!(p.folder) && c["prompt"].as_str().unwrap().contains("Go on.")).next_back().unwrap();
+        assert!(last["prompt"].as_str().unwrap().contains("use euros everywhere"), "{last}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn failed_checks_go_back_and_the_third_waits_for_the_user() {
     let w = World::new().await;
     let p = w.project("api", false, None);

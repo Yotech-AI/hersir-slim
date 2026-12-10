@@ -186,12 +186,34 @@ pub fn add(app: &App, folder: &str, repo: Option<&str>, create: bool) -> Result<
     }
     let (provider, model, effort) = app.chief_pick();
     let id = app.db.exec(
-        "INSERT INTO projects(name, folder, repo_url, provider, model, effort, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![name, folder.display().to_string(), git::origin_url(&folder), provider, model, effort, now_ms()],
+        "INSERT INTO projects(name, folder, repo_url, provider, model, effort, created_at, default_branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![name, folder.display().to_string(), git::origin_url(&folder), provider, model, effort, now_ms(), git::default_branch(&folder)],
     );
     let project = get(&app.db, id).ok_or_else(|| anyhow!("The project couldn't be saved."))?;
     app.state_changed();
     Ok(Added { project, notes, existed: false })
+}
+
+/// The project's default branch: decided when the project was added and kept. It is looked for again only when
+/// that branch is gone (renamed), and then never taken from what happens to be checked out.
+pub fn default_branch(db: &Db, p: &Project) -> String {
+    let kept: Option<String> = db.one("SELECT default_branch FROM projects WHERE id = ?1", [p.id], |r| r.get::<_, Option<String>>(0)).flatten();
+    let found = match &kept {
+        Some(b) => {
+            let there = ["refs/remotes/origin/", "refs/heads/"].iter().any(|at| git::rev(&p.folder, &format!("{at}{b}")).is_some());
+            if there || git::head(&p.folder).is_none() {
+                return b.clone();
+            }
+            match git::known_default_branch(&p.folder, false) {
+                Some(now) => now,
+                None => return b.clone(),
+            }
+        }
+        // A project from before this was kept.
+        None => git::default_branch(&p.folder).unwrap_or_else(|| "main".into()),
+    };
+    db.exec("UPDATE projects SET default_branch = ?1 WHERE id = ?2", params![found, p.id]);
+    found
 }
 
 /// Adds every checkout with a `hersir.md` that sits directly in a `projects-in` folder and isn't a project yet.

@@ -133,7 +133,7 @@ impl App {
             }
         }
         let defaults = crate::switches::computer(&self.paths).defaults;
-        let (s, w, _) = crate::switches::for_project(&project.folder, defaults);
+        let (s, w, _) = crate::switches::for_project(&project.folder, &crate::projects::default_branch(&self.db, project), defaults);
         self.switch_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(project.id, (Instant::now(), s, w.clone()));
         (s, w)
     }

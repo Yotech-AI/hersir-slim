@@ -99,9 +99,15 @@ fn number(args: &Value, key: &str) -> Option<i64> {
 }
 
 /// What `ask_coordinator` carries along from the chat: the user's words in the Chief's current turn, and their files.
-fn from_the_chat(app: &AppRef) -> (Option<String>, Vec<std::path::PathBuf>) {
+/// Words that name another project with `@`, and not this one, are not for this project's coordinator.
+fn from_the_chat(app: &AppRef, project: &projects::Project) -> (Option<String>, Vec<std::path::PathBuf>) {
     let ids = app.chief.current_user.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let messages: Vec<chat::Message> = ids.iter().filter_map(|id| chat::get(&app.db, *id)).collect();
+    let messages: Vec<chat::Message> = ids.iter().filter_map(|id| chat::get(&app.db, *id))
+        .filter(|m| {
+            let named = chief::mentioned(app, &m.text);
+            named.is_empty() || named.iter().any(|n| n.id == project.id)
+        })
+        .collect();
     let words: Vec<&str> = messages.iter().map(|m| m.text.as_str()).filter(|t| !t.trim().is_empty()).collect();
     let files = messages.iter().flat_map(|m| m.attachments.iter()).filter_map(|a| chat::upload(&app.db, a)).map(|u| u.path).collect();
     ((!words.is_empty()).then(|| words.join("\n\n")), files)
@@ -157,7 +163,7 @@ pub fn call(app: &AppRef, name: &str, args: &Value) -> Result<String> {
             // An outside client passes the user's words itself; the chat's own message is for the Chief in the chat.
             let (user_message, files) = match text(args, "user_message") {
                 Some(words) => (Some(words.to_string()), Vec::new()),
-                None => from_the_chat(app),
+                None => from_the_chat(app, &p),
             };
             jobs::ask(app, &p, jobs::Ask {
                 instructions: text(args, "instructions").unwrap_or("").to_string(),
@@ -172,7 +178,7 @@ pub fn call(app: &AppRef, name: &str, args: &Value) -> Result<String> {
             let p = projects::need(&app.db, need(args, "project")?)?;
             let job = jobs::latest(&app.db, p.id).filter(|j| j.status == "question")
                 .ok_or_else(|| anyhow!("{}'s coordinator has no question open.", p.name))?;
-            let (chat_words, files) = from_the_chat(app);
+            let (chat_words, files) = from_the_chat(app, &p);
             let _ = job;
             jobs::ask(app, &p, jobs::Ask { instructions: need(args, "answer")?.to_string(), user_message: chat_words, attachments: files, new_job: false, title: None, with_changes: false })?
         }
