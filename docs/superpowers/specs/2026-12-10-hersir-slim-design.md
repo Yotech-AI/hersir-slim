@@ -531,3 +531,21 @@ says what works and what doesn't.
     sub-agents' tokens and each turn's cost are taken as the difference with the turn before.
 13. **Not built yet:** edit of the computer's settings from the page (tell the Chief), a per-project picker, the
     usage report as a file, tray and notifications, anything for the phone.
+14. **A project works on one job at a time.** A request for a busy project joins the job in progress as a
+    follow-up; it doesn't wait in line as a job of its own. The re-check of a branch that moved past the checked
+    commit isn't built either.
+15. **The default branch is decided when a project is added** and kept (asked again only when that branch is gone),
+    so the branch a job leaves checked out is never taken for it. `hersir.md` in the folder counts only before the
+    first commit or with the default branch checked out.
+16. **The timed check** wakes the Chief every time while work is under way, and once for what only waits, until
+    that changes.
+17. **Permission questions stay the user's.** The Chief's `answer_permission` passes on a one-time answer, and only
+    when the user wrote something after the question was asked; "always" is a button on the question. Coordinators
+    and checkers carry their role in their environment, and `hersir-slim mcp` gives such a session no tools.
+18. **The token is never in an address or on a command line.** `hersir-slim open` uses a one-time code that the
+    page trades for it; an attachment's address is its own key; the data folder is the user's alone; one program
+    runs per data folder (a lock).
+19. **Stopping.** Each CLI runs in a process group of its own, and a stop ends the group. `hersir-slim stop` ends
+    the page's event streams and the working sessions before the program goes; their jobs wait for the next start.
+20. **What the review at the end found** (19 points) is fixed except what `README.md` lists under "What doesn't
+    yet".

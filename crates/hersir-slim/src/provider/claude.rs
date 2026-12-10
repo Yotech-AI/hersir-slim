@@ -564,8 +564,14 @@ pub async fn run_turn(
 }
 
 fn plain_error(stderr: &str, fallback: &str) -> String {
-    let last: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    match last.last() {
+    let said: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // A session that is gone is what matters most, whatever the CLI wrote after it: the turn is then run again in
+    // a fresh session.
+    let gone = said.iter().find(|l| {
+        let l = l.to_ascii_lowercase();
+        l.contains("no conversation found") || l.contains("session") && l.contains("not found")
+    });
+    match gone.or(said.last()) {
         Some(l) => format!("{fallback} It said: {}", l.chars().take(300).collect::<String>()),
         None => fallback.to_string(),
     }
@@ -674,5 +680,12 @@ mod tests {
         let m = parse_models(&r);
         assert_eq!(m.len(), 2);
         assert_eq!((m[0].name.as_str(), m[0].efforts.len(), m[1].name.as_str()), ("Opus 5.5", 2, "haiku"));
+    }
+
+    #[test]
+    fn a_lost_session_is_heard_whatever_follows_it() {
+        let e = plain_error("No conversation found with session ID: abc\nRun with --debug for details.\n", "Claude Code stopped without an answer.");
+        assert!(e.contains("No conversation found"), "{e}");
+        assert!(plain_error("first\nlast\n", "It stopped.").ends_with("It said: last"));
     }
 }

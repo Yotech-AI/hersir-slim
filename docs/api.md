@@ -1,9 +1,10 @@
 # The program's local API
 
 What the chat page (and anything else on this computer) uses to talk to `hersir-slim serve`. It listens on
-`127.0.0.1` only. Every `/api` call needs `Authorization: Bearer <token>`; the token is in the address the page is
-opened with (`http://127.0.0.1:<port>/#t=<token>`), and the page keeps it in `localStorage`. A call with an `Origin`
-that is not the program's own address is refused. Times are Unix milliseconds. Errors are
+`127.0.0.1` only. Every `/api` call needs `Authorization: Bearer <token>`, with two exceptions below. The token is
+never in an address: `hersir-slim open` opens `http://127.0.0.1:<port>/#c=<code>`, the page trades that one-time
+code for the token (`POST /api/enter`) and keeps it in `localStorage`. (`#t=<token>` in the address is still read,
+for the mock and for tests.) A call with an `Origin` or `Host` that is not the program's own address is refused. Times are Unix milliseconds. Errors are
 `{ "error": "<a plain sentence>" }` with a 4xx or 5xx status.
 
 ## State
@@ -63,7 +64,8 @@ Without `before`, the newest `limit` messages. With `q`, only messages that cont
 event stream.
 
 `POST /api/upload` (multipart, field `file`) → `{ "id": "u7", "name": "mock.png", "kind": "image", "url": "…" }`.
-`GET /api/uploads/<id>` gives the file back (the token may also be given as `?t=<token>`, for `<img>`).
+`GET /api/uploads/<id>` gives the file back. It needs no token: the id can't be guessed and is the file's own key,
+because an `<img>` can't send a header.
 
 `POST /api/chat/clear` empties the chat and starts fresh sessions → `{ "ok": true }`.
 
@@ -91,7 +93,9 @@ event stream.
 | `POST /api/questions/<id>` | `{ "allow": true, "always": false }` | Answers a CLI's permission question |
 | `GET /api/usage?from=<ms>&to=<ms>` | | See below |
 | `POST /api/tool/<name>` | the tool's arguments | Calls one of the Chief's tools (used by `hersir-slim mcp`) → `{ "text" }` |
-| `POST /api/quit` | | Stops the program (used by `hersir-slim stop`) |
+| `POST /api/quit` | | Stops the program (used by `hersir-slim stop`); answers `{ "ok": true, "pid": <its process> }`, and the event stream ends |
+| `POST /api/door` | | A one-time code for the page's address, good for a minute: `{ "code": "…" }` |
+| `POST /api/enter` | `{ "code": "…" }` | No token needed. Trades a code for `{ "token": "…" }`, once; 401 for a spent or unknown code |
 
 `GET /api/usage` →
 

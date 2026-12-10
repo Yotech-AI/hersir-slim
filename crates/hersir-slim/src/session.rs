@@ -169,7 +169,15 @@ pub async fn run(app: &AppRef, spec: RunSpec, mut on_event: impl FnMut(&TurnEven
 /// therefore the difference with what the session had reported before, which is kept per session.
 fn settle_usage(app: &AppRef, outcome: &mut Outcome) {
     let u = &mut outcome.usage;
-    let Some(session) = outcome.session_id.as_deref().filter(|_| u.measured) else { return };
+    if !u.measured {
+        // The turn ended without figures (its process was ended, or it broke). What it used shows up in the
+        // session's totals at the next turn; remember that those are then the role's own, not its sub-agents'.
+        if let Some(session) = outcome.session_id.as_deref() {
+            app.db.kv_set(&format!("usage.{session}.gap"), "1");
+        }
+        return;
+    }
+    let Some(session) = outcome.session_id.clone() else { return };
     let key = format!("usage.{session}");
     let before: (i64, i64, i64, f64) = app.db.kv_get(&key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
     let (all_in, all_out, all_cached) = u.session_total;
@@ -183,6 +191,13 @@ fn settle_usage(app: &AppRef, outcome: &mut Outcome) {
     u.sub_cached = (all_cached - b_cached - u.cached).max(0);
     if u.cost.is_some() {
         u.cost = Some((cost - b_cost).max(0.0));
+    }
+    let gap = format!("usage.{session}.gap");
+    if running && app.db.kv_get(&gap).is_some() {
+        app.db.kv_del(&gap);
+        u.input += std::mem::take(&mut u.sub_input);
+        u.output += std::mem::take(&mut u.sub_output);
+        u.cached += std::mem::take(&mut u.sub_cached);
     }
 }
 

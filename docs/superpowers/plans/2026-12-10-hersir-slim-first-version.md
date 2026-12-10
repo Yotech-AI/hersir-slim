@@ -113,6 +113,7 @@ ui/                              the chat page (Vite, React, TypeScript), built 
   attachments, questions, usage, add project, search. Checked by screenshots against the fake.
 - [x] **14. Real runs.** Two throwaway repositories with local remotes: a job from chat to tested branch on real
   Claude Code; a question; a failing check; usage numbers. Fix what breaks.
-- [ ] **15. README and review.** How to start, what works, what does not. A fresh reviewer on the whole branch.
+- [x] **15. README and review.** How to start, what works, what does not. A fresh reviewer on the whole branch
+  (19 findings; fixed, or listed in the README under "What doesn't yet").
 - [ ] **Stretch.** Codex as a provider; a Tauri window. (Not done. Done instead, for speed: the Chief's CLI
   process is kept between messages and started when the page opens.)
